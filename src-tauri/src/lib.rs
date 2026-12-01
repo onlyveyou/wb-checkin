@@ -16,6 +16,8 @@ mod antigravity;
 mod config_merge;
 mod credits;
 mod doubao;
+// 「哪类模型报的错」的统一记录：本进程 + 8901 网关两路来源合并给前端。
+mod errors;
 mod ferry;
 mod freehub;
 mod growth;
@@ -1264,6 +1266,23 @@ async fn freehub_inject_state() -> Value {
     freehub::inject_state().await
 }
 
+/// 最近报错：本进程（国际版摆渡）记的 + 8901 网关自己记的，按时间倒序合并。
+///
+/// 前端拿到后按 `channel` 分派：国际版的显示在国际版摆渡页，豆包的显示在豆包页；
+/// 同时把没见过的条目弹成推送卡片。
+#[tauri::command]
+async fn errors_recent(limit: Option<usize>) -> Value {
+    let limit = limit.unwrap_or(30).clamp(1, 100);
+    let mut items: Vec<Value> = errors::recent(0)["errors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    items.extend(freehub::recent_errors().await);
+    items.sort_by_key(|item| std::cmp::Reverse(item["ts"].as_u64().unwrap_or(0)));
+    items.truncate(limit);
+    serde_json::json!({ "errors": items })
+}
+
 /// 自定义模型的总开关：关掉就把这套渠道的条目从 WorkBuddy 摘掉，打开再写回。
 #[tauri::command]
 async fn freehub_set_inject_all(enabled: bool) -> Result<Value, String> {
@@ -1894,6 +1913,7 @@ pub fn run() {
             freehub_inject_state,
             freehub_set_inject,
             freehub_set_inject_all,
+            errors_recent,
             ferry_import,
             ferry_selection,
             ferry_set_proxy,

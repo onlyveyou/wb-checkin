@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import * as api from "../api";
 import type { DoubaoLoginStatus, DoubaoQuota, DoubaoState, InjectEntry } from "../types";
 import ModelInjectPicker, { type ModelRow } from "./ModelInjectPicker";
+import { ErrorList } from "./ErrorList";
 
 const POLL_MS = 5000;
 const LOGIN_POLL_MS = 2500;
@@ -401,6 +402,8 @@ export default function DoubaoPanel({
           </div>
         </>
       )}
+
+      <ErrorList channel="doubao" active={active} />
     </>
   );
 }

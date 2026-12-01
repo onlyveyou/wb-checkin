@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../api";
 import type { WbaiModels, WbaiStatus, WbaiVerdict } from "../types";
+import { ErrorList } from "./ErrorList";
 
 const POLL_MS = 2500;
 const LOG_POLL_MS = 6000;
@@ -504,6 +505,8 @@ export default function WbaiPanel({
           ))
         )}
       </div>
+
+      <ErrorList channel="wbai" active={active} />
     </>
   );
 }

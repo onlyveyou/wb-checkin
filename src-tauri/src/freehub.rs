@@ -1254,8 +1254,23 @@ fn client(timeout: u64) -> Result<reqwest::Client, String> {
 fn allowed(path: &str) -> bool {
     matches!(
         path,
-        "/state" | "/provider" | "/delete" | "/tier" | "/test" | "/inject"
+        "/state" | "/provider" | "/delete" | "/tier" | "/test" | "/inject" | "/errors"
     )
+}
+
+/// 网关自己记下的报错。
+///
+/// 聊天流量是 WorkBuddy 直连 8901 的，本进程看不到请求，只能问网关要。
+/// 网关没起 / 旧版本没有这个接口时返回空清单 —— 拉不到错误不该让整个面板报错。
+pub async fn recent_errors() -> Vec<Value> {
+    match call(reqwest::Method::GET, "/errors", None, 2).await {
+        Ok(value) => value
+            .get("errors")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn call(method: reqwest::Method, path: &str, body: Option<Value>, timeout: u64) -> Result<Value, String> {

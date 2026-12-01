@@ -14,6 +14,7 @@ import type {
   PendingAccount,
   PendingTask,
   StorePaths,
+  ModelError,
   SwitchPreflight,
   SysMetrics,
   UsageSummary,
@@ -28,6 +29,8 @@ import DoubaoPanel from "./components/DoubaoPanel";
 import AntigravityPanel from "./components/AntigravityPanel";
 import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
+import { channelTab } from "./components/ErrorList";
+import { PushToast, type PushItem } from "./components/PushToast";
 
 /**
  * 这条任务能不能被自动代做（决定是否显示「去体验」）。
@@ -144,6 +147,8 @@ export default function App() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "warn" | "danger"; text: string } | null>(null);
+  /** 右下角推送：模型报错的即时提醒，不拦住手里的事。 */
+  const [pushes, setPushes] = useState<PushItem[]>([]);
 
   // 积分：按账号 id 缓存查询结果；未查询过的账号没有条目
   const [credits, setCredits] = useState<Record<string, CreditItem>>({});
@@ -749,6 +754,58 @@ export default function App() {
       setBanner({ kind: "danger", text: String(error) });
     }
   };
+
+  // ── 模型报错的推送 ──────────────────────────────────────────────────────
+  // 每 5 秒问一次「有没有新报错」。首次只建立基线：历史错误不该在启动时一起弹，
+  // 那是翻旧账，不是提醒。
+  const seenErrors = useRef<Set<string>>(new Set());
+  const lastPushAt = useRef<Map<string, number>>(new Map());
+  const pushReady = useRef(false);
+
+  useEffect(() => {
+    let alive = true;
+    const keyOf = (item: ModelError) => `${item.channel}|${item.id}|${item.ts}`;
+
+    const tick = async () => {
+      let errors: ModelError[];
+      try {
+        errors = (await api.errorsRecent(30)).errors;
+      } catch {
+        return; // 拿不到就跳过这一轮：提醒失败不该反过来打扰用户
+      }
+      if (!alive) return;
+
+      const fresh = errors.filter((item) => !seenErrors.current.has(keyOf(item)));
+      errors.forEach((item) => seenErrors.current.add(keyOf(item)));
+      if (!pushReady.current) {
+        pushReady.current = true;
+        return;
+      }
+      if (fresh.length === 0) return;
+
+      const now = Date.now();
+      const accepted = fresh.filter((item) => {
+        // 同一条错误 60 秒内只弹一次：上游抖动时别把屏幕刷满
+        const signature = `${item.channel}|${item.source}|${item.model}|${item.status}|${item.message}`;
+        const last = lastPushAt.current.get(signature) ?? 0;
+        if (now - last < 60_000) return false;
+        lastPushAt.current.set(signature, now);
+        return true;
+      });
+      if (accepted.length === 0) return;
+
+      setPushes((prev) =>
+        [...accepted.map((item) => ({ key: keyOf(item), error: item })), ...prev].slice(0, 3),
+      );
+    };
+
+    void tick();
+    const timer = window.setInterval(() => void tick(), 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   return (
     <div className="shell">
@@ -1381,6 +1438,16 @@ export default function App() {
           }}
         />
       )}
+
+      {/* 点推送卡片直接跳到报错的那一类模型所在页 */}
+      <PushToast
+        items={pushes}
+        onOpen={(error) => {
+          setTab(channelTab(error.channel) as Tab);
+          setPushes((prev) => prev.filter((item) => item.error.channel !== error.channel));
+        }}
+        onDismiss={(key) => setPushes((prev) => prev.filter((item) => item.key !== key))}
+      />
     </div>
   );
 }

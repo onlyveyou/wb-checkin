@@ -12,6 +12,7 @@ import type {
   LocalAiDetect,
   LocalAiLogTail,
   LocalAiStatus,
+  ModelError,
   LogRecord,
   FerryLogTail,
   FerryStatus,
@@ -438,6 +439,10 @@ export const antigravitySave = (models: string[] | string) =>
 
 export const antigravityTest = (model?: string) =>
   invoke<FreeHubTestResult>("antigravity_test", { model: model ?? null });
+
+/** 最近报错：国际版摆渡 + 8901 网关两路合并，时间倒序。 */
+export const errorsRecent = (limit = 30) =>
+  invoke<{ errors: ModelError[] }>("errors_recent", { limit });
 
 export const freehubInjectModels = () => invoke<string>("freehub_inject_models");
 

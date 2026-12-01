@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import * as api from "../api";
 import type { AntigravityLoginStatus, AntigravityQuota, AntigravityState, InjectEntry } from "../types";
 import ModelInjectPicker, { type ModelRow } from "./ModelInjectPicker";
+import { ErrorList } from "./ErrorList";
 
 /**
  * Antigravity：本地网关反代 Google Cloud Code Assist。
@@ -319,6 +320,8 @@ export default function AntigravityPanel({
           </div>
         </>
       )}
+
+      <ErrorList channel="antigravity" active={active} />
     </>
   );
 }

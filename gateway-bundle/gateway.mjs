@@ -292,6 +292,42 @@ function cool(entry, ms, reason) {
   s.lastError = reason;
 }
 
+// ── 报错记录（给 app 弹推送用）────────────────────────────────────────────
+// app 看不到直连 8901 的聊天流量，所以「用的是哪类模型、报的什么错」只能网关自己记。
+// 内存环形 80 条，app 每 5 秒拉一次 /admin/api/errors，合并成右下角的推送卡片。
+//
+// 只记「用户会看到失败」的那几种：未登录拦截、额度耗尽、流中断、最终全部候选失败。
+// 中途换一家就成功的降级不记 —— 那是网关在干活，不是用户的错。
+const ERRORS = [];
+const ERROR_CAP = 80;
+const ERROR_DEDUP_MS = 60 * 1000;
+let ERROR_SEQ = 1;
+
+/** 把候选模型归到 app 里对应的页面：三个网页额度平台各自一页，其余算「自定义模型」。 */
+function channelOf(entry) {
+  const kind = entry && entry.kind;
+  return kind === 'doubao' || kind === 'orcaterm' || kind === 'antigravity' ? kind : 'custom';
+}
+
+function recordError({ channel, source, model, status, message }) {
+  const text = String(message || '').replace(/\s*\n\s*/g, ' ').trim().slice(0, 240);
+  if (!text) return;
+  const now = Date.now();
+  const id = ERROR_SEQ++;
+  const last = ERRORS[ERRORS.length - 1];
+  // 重试风暴里同一条会连刷几十次：窗口内只留一行，次数 +1，但换个新 id
+  // —— app 是按 id 判断「有没有新情况」的。
+  if (last && last.channel === channel && last.source === source && last.model === model
+    && last.status === status && last.message === text && now - last.ts < ERROR_DEDUP_MS) {
+    last.id = id;
+    last.ts = now;
+    last.count += 1;
+    return;
+  }
+  ERRORS.push({ id, ts: now, channel, source, model, status, message: text, count: 1 });
+  while (ERRORS.length > ERROR_CAP) ERRORS.shift();
+}
+
 // ── 候选队列 ──────────────────────────────────────────────────────────────
 /**
  * 客户端点名的模型优先；`auto` / 未知模型名走整条分组队列。
@@ -1218,13 +1254,18 @@ async function handleCompletions(req, res, rawBody) {
   if (wantsOrca(payload, requested) && !orcaLoggedIn()) {
     const failed = authFailed('orcaterm');
     log('WARN', `拦截 OrcaTerm 请求：${failed ? '登录态已失效' : '未登录'}`);
+    const message = failed ? failed.message : ORCA_LOGIN_HINT;
+    recordError({
+      channel: 'orcaterm', source: 'OrcaTerm', model: requested || 'auto', status: 401, message,
+    });
     // 失效和「从没登过」是两回事：前者该点「重新登录」，后者该点「扫码登录」。
-    return openAiError(res, 401, failed
-      ? failed.message
-      : ORCA_LOGIN_HINT, 'orcaterm_not_logged_in');
+    return openAiError(res, 401, message, 'orcaterm_not_logged_in');
   }
   if (wantsDoubao(payload, requested) && !doubaoLoggedIn()) {
     log('WARN', '拦截豆包请求：未登录');
+    recordError({
+      channel: 'doubao', source: '豆包', model: requested || 'auto', status: 401, message: DOUBAO_LOGIN_HINT,
+    });
     return openAiError(res, 401, DOUBAO_LOGIN_HINT, 'doubao_not_logged_in');
   }
   if (wantsAntigravity(payload, requested) && !antigravityLoggedIn()) {
@@ -1233,10 +1274,18 @@ async function handleCompletions(req, res, rawBody) {
     // 返回码和 type 分开，客户端/用户才不会又去扫一遍码。
     const regionBlocked = Boolean(failed && /UNSUPPORTED_LOCATION|地区|不支持的国家/.test(failed.message));
     log('WARN', `拦截 Antigravity 请求：${regionBlocked ? '账号地区不支持' : (failed ? '已失效/不可用' : '未登录')}`);
+    const agMessage = failed ? failed.message : ANTIGRAVITY_LOGIN_HINT;
+    recordError({
+      channel: 'antigravity',
+      source: 'Antigravity',
+      model: requested || 'auto',
+      status: regionBlocked ? 403 : 401,
+      message: agMessage,
+    });
     return openAiError(
       res,
       regionBlocked ? 403 : 401,
-      failed ? failed.message : ANTIGRAVITY_LOGIN_HINT,
+      agMessage,
       regionBlocked ? 'antigravity_location_unsupported' : 'antigravity_not_logged_in',
     );
   }
@@ -1245,18 +1294,27 @@ async function handleCompletions(req, res, rawBody) {
     const why = skippedEntries.length
       ? `当前分组「${TIER}」下 ${skippedEntries.length} 个候选全部因缺 apiKey 被跳过。请到 http://127.0.0.1:${PORT}/providers 查看。`
       : '网关队列为空，请检查 config.json 的 tiers';
+    recordError({
+      channel: 'custom', source: '网关', model: requested || 'auto', status: 500, message: why,
+    });
     return openAiError(res, 500, why);
   }
 
   const list = rawList.filter((e) => supportsPayload(e, payload));
   if (!list.length) {
-    return openAiError(res, 400, '本次请求含图片，但没有能读图的候选模型。豆包与 OrcaTerm 走的是网页版，拿不到图片；请改用 Antigravity（Gemini）或自己填 key 的视觉模型。', 'invalid_request_error');
+    const why = '本次请求含图片，但没有能读图的候选模型。豆包与 OrcaTerm 走的是网页版，拿不到图片；请改用 Antigravity（Gemini）或自己填 key 的视觉模型。';
+    recordError({
+      channel: 'custom', source: '网关', model: requested || 'auto', status: 400, message: why,
+    });
+    return openAiError(res, 400, why, 'invalid_request_error');
   }
 
   const tried = [];
   const blockedProviders = new Set();
   let lastDetail = '';
   let lastCode = 502;
+  // 最终全部失败时要标清楚「最后试的是谁」，弹框才有模型名可显示
+  let lastEntry = null;
   const startedAt = Date.now();
 
   for (let i = 0; i < Math.min(list.length, MAX_ATTEMPTS); i++) {
@@ -1267,6 +1325,7 @@ async function handleCompletions(req, res, rawBody) {
     const entry = list[i];
     // 同一家已经判为账号级故障（风控/额度/登录失效），换它下面别的模型只是白打一遍
     if (blockedProviders.has(entry.pname)) continue;
+    lastEntry = entry;
     const isOrca = entry.kind === 'orcaterm';
     const isDoubao = entry.kind === 'doubao';
     const isAg = entry.kind === 'antigravity';
@@ -1348,6 +1407,9 @@ async function handleCompletions(req, res, rawBody) {
       if (orcaAuthError) {
         // 记下来：面板/health 之后会如实报「已失效」，而不是继续显示「已登录」。
         markAuthFailed('orcaterm', orcaAuthError, 401);
+        recordError({
+          channel: 'orcaterm', source: 'OrcaTerm', model: entry.model, status: 401, message: orcaAuthError,
+        });
         return openAiError(res, 401, orcaAuthError, 'orcaterm_not_logged_in');
       }
       const cls = classify(entry, r.code, rBody);
@@ -1360,6 +1422,10 @@ async function handleCompletions(req, res, rawBody) {
           lastDetail = cls.reason;
           lastCode = 429;
           if (!list.slice(i + 1).some((e) => e.pname !== entry.pname)) {
+            recordError({
+              channel: channelOf(entry), source: entry.pname, model: entry.model,
+              status: 429, message: cls.reason,
+            });
             return openAiError(res, 429, cls.reason, 'quota_exhausted');
           }
           continue;
@@ -1455,6 +1521,11 @@ async function handleCompletions(req, res, rawBody) {
       log('WARN', `${entry.raw} → Antigravity 流失败：${failure.message}`);
       if (started) {
         // 已经吐了半截，再换模型会拼接两个回答，只能收尾
+        // 用户看到的是「回答到一半断了」，必须记下来，否则只像是自己看漏了。
+        recordError({
+          channel: 'antigravity', source: entry.pname, model: entry.model,
+          status: 0, message: `回答中断：${failure.message}`,
+        });
         if (!res.writableEnded) { res.write(frame({}, 'stop')); res.end('data: [DONE]\n\n'); }
         return;
       }
@@ -1483,7 +1554,16 @@ async function handleCompletions(req, res, rawBody) {
       if (res.flushHeaders) res.flushHeaders();
       if (r.first && r.first.length) res.write(r.first);
       r.child.stdout.on('data', (d) => { if (!res.writableEnded) res.write(d); });
-      r.child.on('close', () => { if (!res.writableEnded) res.end(); });
+      r.child.on('close', (code) => {
+        // 非 0 退出 = 上游在流里断了：客户端看到的是「说到一半停住」，得留个记录。
+        if (code !== 0 && code !== null && !res.writableEnded) {
+          recordError({
+            channel: channelOf(entry), source: entry.pname, model: entry.model,
+            status: 0, message: `回答中断（上游连接退出码 ${code}）`,
+          });
+        }
+        if (!res.writableEnded) res.end();
+      });
       req.on('close', () => { try { r.child.kill('SIGKILL'); } catch {} });
       return;
     }
@@ -1498,11 +1578,21 @@ async function handleCompletions(req, res, rawBody) {
         lastDetail = cls.reason;
         lastCode = 429;
         if (!list.slice(i + 1).some((e) => e.pname !== entry.pname)) {
+          recordError({
+            channel: channelOf(entry), source: entry.pname, model: entry.model,
+            status: 429, message: cls.reason,
+          });
           return openAiError(res, 429, cls.reason, 'quota_exhausted');
         }
         continue;
       }
       log('WARN', `${entry.raw} → ${r.code}（透传）`);
+      // 透传的多半是「请求本身不合上游要求」（400 之类），客户端也会看到同一个错，
+      // 记一条省得用户回头问「为什么它突然报错」。
+      recordError({
+        channel: channelOf(entry), source: entry.pname, model: entry.model,
+        status: r.code || 502, message: failBody || '上游无响应',
+      });
       res.writeHead(r.code || 502, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(failBody || JSON.stringify({ error: { message: '上游无响应' } }));
     }
@@ -1522,6 +1612,16 @@ async function handleCompletions(req, res, rawBody) {
   const tailMsg = blockedProviders.size || /地区不可用|UNSUPPORTED_LOCATION|重新登录|未登录/.test(lastDetail)
     ? ''
     : '建议稍后重试，或在 /health 查看各模型冷却状态。';
+  // 只留一句人话给弹框：试了几个、最后卡在谁身上。中间的降级过程在日志里。
+  recordError({
+    channel: channelOf(lastEntry),
+    source: lastEntry ? lastEntry.pname : '网关',
+    model: lastEntry ? lastEntry.model : (requested || 'auto'),
+    status: blockedProviders.size ? 429 : lastCode,
+    message: tried.length > 1
+      ? `试了 ${tried.length} 个模型都失败。${lastDetail}`
+      : lastDetail,
+  });
   openAiError(
     res,
     blockedProviders.size ? 429 : lastCode,
@@ -1989,6 +2089,8 @@ function readJsonBody(req) {
 async function handleAdminApi(req, res, route) {
   try {
     if (route === '/admin/api/state') return sendJson(res, 200, adminState());
+    // app 拉取本网关记下的报错（跨页面弹推送用）。GET 即可，不需要 POST 体。
+    if (route === '/admin/api/errors') return sendJson(res, 200, { ok: true, errors: ERRORS.slice(-60) });
     if (route === '/admin/api/reload') {
       // 给 orcaterm_auth.mjs 写完 cookie 后调用：重读配置文件 + 重建队列，不重启进程
       try {

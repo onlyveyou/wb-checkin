@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import * as api from "../api";
 import type { InjectEntry, OrcaTermLoginStatus, OrcaTermState } from "../types";
 import ModelInjectPicker, { type ModelRow } from "./ModelInjectPicker";
+import { ErrorList } from "./ErrorList";
 
 /**
  * OrcaTerm 免费模型配置。
@@ -328,6 +329,8 @@ export default function OrcaTermPanel({
           </div>
         </>
       )}
+
+      <ErrorList channel="orcaterm" active={active} />
     </>
   );
 }

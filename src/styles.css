@@ -2945,3 +2945,231 @@ body {
   color: var(--muted);
   background: rgba(127, 127, 127, 0.1);
 }
+
+/* ── 报错：页面内的列表 + 右下角推送 ──────────────────────────────────── */
+
+.errbox {
+  margin-top: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.errbox-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 14px;
+  background: var(--surface-sunken);
+  border: 0;
+  border-bottom: 1px solid transparent;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+}
+
+.errbox-head:hover {
+  background: var(--bg);
+}
+
+.errbox-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.errbox-sub {
+  font-size: 11px;
+  color: var(--muted);
+  flex: 1;
+}
+
+.errbox-toggle {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.errbox-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+
+.errbox-row {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+
+.errbox-row:first-child {
+  border-top: 0;
+}
+
+.errbox-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.errbox-line code {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-sunken);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.errbox-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+
+.errbox-tag.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.errbox-tag.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.errbox-time {
+  font-size: 11px;
+  color: var(--faint);
+  margin-left: auto;
+}
+
+.errbox-times {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.errbox-msg {
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.errbox-hint {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* 推送卡片：固定在右下角，不占文档流、不挡中间的操作 */
+.push-stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 320px;
+  max-width: calc(100vw - 36px);
+  pointer-events: none;
+}
+
+.push-card {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--muted);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgba(35, 33, 30, 0.14);
+  pointer-events: auto;
+  animation: push-in 220ms ease-out;
+}
+
+.push-card.danger {
+  border-left-color: var(--danger);
+}
+
+.push-card.warn {
+  border-left-color: var(--warn);
+}
+
+.push-main {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 26px 10px 12px;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.push-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.push-time {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--faint);
+}
+
+.push-model {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.push-msg {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.push-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  line-height: 1;
+  font-size: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.push-close:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+
+@keyframes push-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as api from "../api";
 import type { FreeHubDiagnostics, FreeHubProvider, FreeHubSelfcheck, FreeHubState } from "../types";
+import { ErrorList } from "./ErrorList";
 
 /**
  * 自定义模型（免费渠道）。
@@ -940,6 +941,8 @@ export default function FreeHubPanel({
           </div>
         </>
       )}
+
+      <ErrorList channel="custom" active={active} />
     </>
   );
 }

@@ -1774,6 +1774,7 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
         .unwrap_or(0);
 
     let Some(token) = read_token() else {
+        crate::errors::record("wbai", "国际版", &model, 401, "还没有登录国际版账号");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "还没有登录国际版账号");
     };
 
@@ -1807,6 +1808,13 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
             Err(error) => {
                 log_line(&format!("建连失败 第{}次：{error}", attempt + 1));
                 if attempt == 2 {
+                    crate::errors::record(
+                        "wbai",
+                        "国际版",
+                        &model,
+                        502,
+                        &format!("连不上国际版（试了 3 次）：{error}"),
+                    );
                     return error_response(
                         StatusCode::BAD_GATEWAY,
                         format!("上游不可达：{error}"),
@@ -1828,6 +1836,14 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
             "上游 {status} model={model}：{}",
             text.chars().take(300).collect::<String>()
         ));
+        // 面板/弹框要的是「哪类模型 + 一句人话」，原始 JSON 里 displayMsg.zh 才是这句。
+        crate::errors::record(
+            "wbai",
+            "国际版",
+            &model,
+            status.as_u16(),
+            &crate::errors::brief(&text),
+        );
         // 上游的错误体本身就是给客户端看的，能原样透就原样透。
         return match serde_json::from_str::<Value>(&text) {
             Ok(value) => json_response(
@@ -1855,6 +1871,7 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
             }
             Err(error) => {
                 log_line(&format!("非流式失败 model={model}：{error}"));
+                crate::errors::record("wbai", "国际版", &model, 502, &error);
                 error_response(StatusCode::BAD_GATEWAY, error)
             }
         };
@@ -1880,9 +1897,20 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
     let head_model = model.clone();
     let stats_model = model.clone();
 
+    let err_model = model.clone();
     let head = response
         .bytes_stream()
-        .map_err(std::io::Error::other)
+        .map_err(move |error| {
+            // 流在半路断开：客户端看到的是「回答到一半停了」，这里记一条才好对上。
+            crate::errors::record(
+                "wbai",
+                "国际版",
+                &err_model,
+                0,
+                &format!("流式响应中断：{error}"),
+            );
+            std::io::Error::other(error)
+        })
         .map_ok(move |chunk| {
             if chunk.windows(6).any(|window| window == b"[DONE]") {
                 done_in_body.store(true, Ordering::Relaxed);

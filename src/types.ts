@@ -894,3 +894,24 @@ export interface AntigravityLoginStatus {
   credential: boolean;
   email: string;
 }
+
+/**
+ * 一条模型报错。
+ *
+ * 两个来源共用这个形状：本进程的国际版摆渡，以及 8901 网关自己记的。
+ * `channel` 决定它显示在哪个页面（wbai / custom / doubao / orcaterm / antigravity），
+ * `source` 是具体上游名。
+ */
+export interface ModelError {
+  id: number;
+  /** 毫秒时间戳 */
+  ts: number;
+  channel: string;
+  source: string;
+  model: string;
+  /** 上游状态码；流中断这类没有 HTTP 语义的记 0。 */
+  status: number;
+  message: string;
+  /** 去重窗口内重复出现的次数 */
+  count: number;
+}

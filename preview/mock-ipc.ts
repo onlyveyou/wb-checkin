@@ -311,7 +311,45 @@ const ferryLogLines = [
   "2026-10-20T04:21:19.402Z 请求 opencode/glm-5.3-flash-free：首字 1.3s，总计 4.8s",
 ];
 
+/** 预览用的报错样本：三个页面各一条，方便看列表与推送的样式。 */
+const modelErrors = [
+  {
+    id: 3,
+    ts: Date.now() - 60_000,
+    channel: "wbai",
+    source: "国际版",
+    model: "deepseek-v4.1-flash",
+    status: 429,
+    message: "模型繁忙，请换模型或稍后重试",
+    count: 2,
+  },
+  {
+    id: 2,
+    ts: Date.now() - 240_000,
+    channel: "custom",
+    source: "groq",
+    model: "llama-3.3-70b",
+    status: 502,
+    message: "上游 5xx：Bad gateway",
+    count: 1,
+  },
+  {
+    id: 1,
+    ts: Date.now() - 600_000,
+    channel: "doubao",
+    source: "豆包",
+    model: "doubao",
+    status: 401,
+    message: "豆包未登录：点「登录」在弹出的浏览器里登一次",
+    count: 1,
+  },
+];
+
 const routes: Record<string, Handler> = {
+  // 预览环境按 limit 截断，跟后端一样返回 { errors }
+  errors_recent: (_c, args) => ({
+    errors: modelErrors.slice(0, Number(args?.limit ?? 30)),
+  }),
   list_accounts: () => accounts,
   get_config: () => ({
     auto_enabled: true,
