@@ -3065,11 +3065,12 @@ body {
   color: var(--muted);
 }
 
-/* 推送卡片：固定在右下角，不占文档流、不挡中间的操作 */
+/* 推送卡片：固定在右上角、标题栏下方，不占文档流、不挡中间的操作。
+   54px 是标题栏高度，再留 8px 呼吸 —— 压上去会盖住标题和右侧按钮。 */
 .push-stack {
   position: fixed;
   right: 18px;
-  bottom: 18px;
+  top: 62px;
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -3163,10 +3164,11 @@ body {
   color: var(--text);
 }
 
+/* 从上方滑进来：卡片贴在右上角，反向位移才对得上「从上面掉下来」的观感 */
 @keyframes push-in {
   from {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(-10px);
   }
   to {
     opacity: 1;
