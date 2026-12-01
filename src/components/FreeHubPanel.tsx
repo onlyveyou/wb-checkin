@@ -96,6 +96,9 @@ export default function FreeHubPanel({
   }, [active, refresh]);
 
   const offline = state?.offline === true;
+  // 网关广播的 injectAll 是本机配置里的总开关。state 还没回来时按「关」渲染，
+  // 与后端默认值一致（默认不往 WorkBuddy 写），避免开关在加载瞬间闪一下「开」。
+  const injectAll = state?.injectAll === true;
   const providers = useMemo(() => state?.providers ?? [], [state]);
   const missing = providers.filter((p) => !p.keyPresent && !p.allowNoKey).length;
   const ready = providers.filter((p) => p.keyPresent && !p.disabled).length;
@@ -115,6 +118,22 @@ export default function FreeHubPanel({
     try {
       await action();
       if (done) setNotice(done);
+      await refresh();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** 总开关：关掉时后端会当场把条目摘掉，这里把它的原话显示出来（摘了几条）。 */
+  async function toggleInjectAll() {
+    const next = !injectAll;
+    setBusy("inject-all");
+    setNotice(null);
+    try {
+      const result = await api.freehubSetInjectAll(next);
+      setNotice(result.message);
       await refresh();
     } catch (error) {
       onError(String(error));
@@ -549,6 +568,31 @@ export default function FreeHubPanel({
     <>
       {head}
       {notice && <div className="banner">{notice}</div>}
+
+      {/* 总开关放在列表页最上方：它管的是这一整页的渠道，不属于某一家。
+          网关离线时也给出来 —— 服务没跑时更要能关掉，否则残留条目清不掉。 */}
+      <div className="panel settings" style={{ marginBottom: 12 }}>
+        <div className="row">
+          <div>
+            <div className="row-label">
+              写入 WorkBuddy
+              <span className="ferry-sub">这套渠道的总开关</span>
+            </div>
+            <div className="row-hint">
+              {injectAll
+                ? "开启时，填了 key 的渠道与豆包 / OrcaTerm / Antigravity 的注入会写进 WorkBuddy 的模型列表。关掉后条目立刻摘除，网关本身照常运行。"
+                : "已关闭：这套渠道的模型不会出现在 WorkBuddy 里。各平台开关与模型勾选都保留着，重新打开时原样写回，不用重新配。"}
+            </div>
+          </div>
+          <button
+            className="switch"
+            data-on={injectAll}
+            aria-label={injectAll ? "关闭自定义模型注入" : "开启自定义模型注入"}
+            disabled={busy !== null}
+            onClick={() => void toggleInjectAll()}
+          />
+        </div>
+      </div>
 
       {offline ? (
         <div className="panel settings">

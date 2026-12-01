@@ -104,7 +104,8 @@ let DEFAULT_PROVIDER = CFG.defaultProvider
 //
 // 注入开关（CFG.inject）是「哪些模型写进 WorkBuddy models.json」的唯一事实来源，
 // 三个字段的含义：
-//   enabled —— 这个平台整体开不开关；关掉就从 models.json 里清掉该平台全部条目
+//   enabled —— 这个平台整体开不开关；**默认关**（没显式打开就一条都不写），
+//              关掉就从 models.json 里清掉该平台全部条目
 //   rotate  —— 「自动轮换」这个虚拟模型内部依次试哪些模型
 //   inject  —— 真正写进 WorkBuddy 的条目，默认只有 ['auto']（单独模型默认不写，免得列表太长）
 function ensureDefaults() {
@@ -145,12 +146,12 @@ function ensureDefaults() {
   };
   for (const [name, s] of Object.entries(seed)) {
     if (!CFG.inject[name]) {
-      CFG.inject[name] = { enabled: true, rotate: s.rotate, inject: ['auto'] };
+      CFG.inject[name] = { enabled: false, rotate: s.rotate, inject: ['auto'] };
       changed = true;
       continue;
     }
     const cur = CFG.inject[name];
-    if (typeof cur.enabled !== 'boolean') { cur.enabled = true; changed = true; }
+    if (typeof cur.enabled !== 'boolean') { cur.enabled = false; changed = true; }
     if (!Array.isArray(cur.rotate)) { cur.rotate = s.rotate; changed = true; }
     if (!Array.isArray(cur.inject) || !cur.inject.length) { cur.inject = ['auto']; changed = true; }
   }
@@ -823,11 +824,24 @@ function orcaLoggedIn() {
 const ORCA_LOGIN_HINT = 'OrcaTerm 未登录：请在 WB-Checkin 软件的「OrcaTerm」标签里点「扫码登录」腾讯云，'
   + '登录后凭据会自动写入网关（未登录时上游是静默空流，会误报"空内容"，所以这里直接拦下）。';
 /** 判断这次请求是否点名了 OrcaTerm 模型 */
+/**
+ * 请求是不是「点名」了某个网页额度渠道。
+ *
+ * 关键：`payload.models` 是**候选集合**，不是点名。WorkBuddy 会把同一组可选的模型
+ * 一起塞进来，里面只要混进一个 antigravity/auto，旧逻辑就把整条请求掐掉返回 401/403
+ * —— 用户明明选的是 wb-free-auto、其他渠道全是通的，却只看到「鉴权失败」
+ * （2026-11-26 实际发生）。所以只有候选**全是**这个渠道时才算点名，混选交给
+ * candidates() 忽略该项。
+ */
+function wantsChannel(payload, requested, pattern, tierName) {
+  if (pattern.test(String(requested || ''))) return true;
+  if (TIER === tierName) return true;
+  const list = Array.isArray(payload.models) ? payload.models.filter(Boolean) : [];
+  return list.length > 0 && list.every((m) => pattern.test(String(m)));
+}
+
 function wantsOrca(payload, requested) {
-  const hit = (s) => /^orcaterm[\/:]/i.test(String(s || ''));
-  if (hit(requested)) return true;
-  if (Array.isArray(payload.models) && payload.models.some(hit)) return true;
-  return TIER === 'orcaterm';
+  return wantsChannel(payload, requested, /^orcaterm[\/:]/i, 'orcaterm');
 }
 /** 豆包网页额度：页面内 fetch 才能拿到站点签名 */
 function doubaoLoggedIn() {
@@ -836,10 +850,7 @@ function doubaoLoggedIn() {
 const DOUBAO_LOGIN_HINT = '豆包未登录：请在 WB-Checkin 软件的「豆包」标签里点「登录豆包」，'
   + '登录后 cookie 自动写入本机网关，额度直接走你的豆包账号。';
 function wantsDoubao(payload, requested) {
-  const hit = (s) => /^doubao[\/:]/i.test(String(s || ''));
-  if (hit(requested)) return true;
-  if (Array.isArray(payload.models) && payload.models.some(hit)) return true;
-  return TIER === 'doubao';
+  return wantsChannel(payload, requested, /^doubao[\/:]/i, 'doubao');
 }
 /** Antigravity（Google Cloud Code Assist）：OAuth refresh_token 在 config.providers 里 */
 function antigravityLoggedIn() {
@@ -851,10 +862,7 @@ function antigravityLoggedIn() {
 const ANTIGRAVITY_LOGIN_HINT = 'Antigravity 未登录：请在 WB-Checkin 软件的「Antigravity」标签里点「Google 登录」，'
   + '登录后 token 自动写入本机网关，之后 WorkBuddy 里就能直接用 Gemini / Claude。';
 function wantsAntigravity(payload, requested) {
-  const hit = (s) => /^antigravity[\/:]/i.test(String(s || ''));
-  if (hit(requested)) return true;
-  if (Array.isArray(payload.models) && payload.models.some(hit)) return true;
-  return TIER === 'antigravity';
+  return wantsChannel(payload, requested, /^antigravity[\/:]/i, 'antigravity');
 }
 /**
  * 豆包会话指纹：同一个 WorkBuddy 会话 → 同一条豆包对话。
@@ -891,6 +899,270 @@ function lastUserText(payload) {
   return '';
 }
 
+// ── 豆包网页渠道的工具调用（协议模拟）────────────────────────────────────
+/**
+ * 豆包网页版没有 function calling 协议，上游只吃一段纯文本，
+ * 所以 `tools` 字段送过去会被彻底忽略（老实现干脆只发 lastUserText）。
+ *
+ * 这里改走「提示词协议」：把工具签名写进提示词，要求模型按固定 JSON 说出要调的工具，
+ * 网关再解析回标准 `tool_calls`。客户端（WorkBuddy）看到的就是正常工具调用，
+ * 自己执行完把 `role:tool` 结果回传，下一轮再拼进文本 —— 观感与官方 API 一致。
+ *
+ * 这不是模型原生能力，输出格式会飘（围栏、前后废话、arguments 串成字符串），
+ * 解析器必须宽容，失败就退化成普通文本，绝不能让整轮请求报错。
+ */
+const TOOL_PROMPT_BUDGET = 9000;   // 工具清单正文预算（字符）
+const HISTORY_BUDGET = 12000;      // 全量历史预算（字符）
+
+function contentText(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c.map((p) => (typeof p === 'string' ? p : (p?.text || ''))).filter(Boolean).join('\n');
+  }
+  return String(c ?? '');
+}
+
+function toolSpecs(payload) {
+  const list = Array.isArray(payload?.tools) ? payload.tools : [];
+  const out = [];
+  for (const t of list) {
+    const fn = t?.function || t;
+    const name = String(fn?.name || '').trim();
+    if (!name) continue;
+    out.push({ name, desc: String(fn?.description || ''), params: fn?.parameters || {} });
+  }
+  return out;
+}
+
+/** 一行一个工具：`- name(a:string, b?:number=1|2) — 描述`，省掉完整 JSON Schema */
+function toolSig(spec, withDesc) {
+  const props = spec.params?.properties && typeof spec.params.properties === 'object'
+    ? spec.params.properties : {};
+  const req = Array.isArray(spec.params?.required) ? spec.params.required : [];
+  const args = Object.keys(props).map((k) => {
+    const p = props[k] || {};
+    const ty = String(p.type || 'any');
+    const en = Array.isArray(p.enum) ? '=' + p.enum.slice(0, 8).map(String).join('|') : '';
+    return `${k}${req.includes(k) ? '' : '?'}:${ty}${en}`;
+  }).join(', ');
+  const desc = withDesc ? String(spec.desc || '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+  return `- ${spec.name}(${args})${desc ? ' — ' + desc : ''}`;
+}
+
+function toolProtocol(specs, opts = {}) {
+  if (!specs.length) return '';
+  const compact = opts.compact === true;
+  const budget = compact ? 4000 : TOOL_PROMPT_BUDGET;
+  const lines = [];
+  let used = 0;
+  let dropped = 0;
+  for (const s of specs) {
+    const line = toolSig(s, !compact);
+    if (used + line.length > budget) { dropped += 1; continue; }
+    used += line.length + 1;
+    lines.push(line);
+  }
+  const head = compact
+    ? '可用外部指令（签名）：\n'
+    : '你所在的运行环境没有文件系统、没有 shell、没有网络，只能输出文字。\n'
+      + '需要真实数据时，输出且仅输出一行：\n'
+      + '@@RUN@@ 指令名 {"参数":"值"} @@END@@\n'
+      + '收到这一行后，调用方会执行，并把结果作为下一条消息发给你。\n'
+      + '规则：不要解释、不要代码块围栏、不要换行；不要声称自己已经执行或已经拿到结果；\n'
+      + '不要使用你自己的任何能力（沙箱、终端、浏览器、搜索）。\n'
+      + '你没有工作目录：参数里的路径、文件名、命令原样照抄用户给的写法，禁止补成绝对路径、禁止套用任何 /home 或沙箱目录。\n'
+      + '不需要数据时用自然语言直接回答，不要出现 @@RUN@@。\n\n'
+      + '可用外部指令：\n';
+  const tail = dropped ? `\n（另有 ${dropped} 个工具因篇幅未列出，确实需要时先说明要用哪个。）\n` : '\n';
+  return head + lines.join('\n') + tail + (opts.forced ? `本轮必须调用工具 ${opts.forced}。\n` : '');
+}
+
+/** 把 OpenAI 消息序列压成纯文本对话记录；tool_calls / tool 结果都转成人能读的形式 */
+function dialogBlock(msgs) {
+  const out = [];
+  for (const m of msgs) {
+    const role = String(m?.role || '');
+    if (role === 'system' || role === 'developer') continue;
+    const t = contentText(m.content).trim();
+    if (role === 'assistant') {
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      const parts = [];
+      if (t) parts.push(t.slice(0, 1200));
+      for (const c of calls) {
+        const fn = c?.function || c || {};
+        const a = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments || {});
+        parts.push(`[调用 ${fn.name || '?'}(${a})]`);
+      }
+      if (parts.length) out.push('assistant: ' + parts.join('\n'));
+      continue;
+    }
+    if (role === 'tool') {
+      out.push(`[工具 ${m.name || m.tool_call_id || '结果'} 返回]\n${t.slice(0, 3000)}`);
+      continue;
+    }
+    if (role === 'user' && t) out.push('user: ' + t.slice(0, 4000));
+  }
+  return out.join('\n\n');
+}
+
+function buildDoubaoPrompt(payload) {
+  const msgs = Array.isArray(payload?.messages) ? payload.messages : [];
+  const specs = toolSpecs(payload);
+  const tc = payload?.tool_choice;
+  const forced = tc && typeof tc === 'object' && tc.function?.name ? String(tc.function.name) : '';
+
+  const sys = msgs
+    .filter((m) => m?.role === 'system' || m?.role === 'developer')
+    .map((m) => contentText(m.content).trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const proto = toolProtocol(specs, { forced });
+
+  // 全量：系统设定 + 工具协议 + 最近的历史（从新往旧填，超预算就停）
+  const history = [];
+  let hUsed = 0;
+  for (const m of msgs) {
+    if (m?.role === 'system' || m?.role === 'developer') continue;
+    const block = dialogBlock([m]);
+    if (!block) continue;
+    history.push({ block, i: history.length });
+  }
+  const kept = [];
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    if (hUsed + history[i].block.length > HISTORY_BUDGET) break;
+    hUsed += history[i].block.length + 2;
+    kept.unshift(history[i].block);
+  }
+  const full = [
+    sys ? `<系统设定>\n${sys.slice(0, 6000)}\n</系统设定>` : '',
+    proto ? `<工具协议>\n${proto}</工具协议>` : '',
+    kept.length ? `<对话记录>\n${kept.join('\n\n')}\n</对话记录>` : '',
+  ].filter(Boolean).join('\n\n');
+
+  // 增量：最后一条 assistant 之后的所有消息 = 本轮真正新增的部分。
+  // 豆包会话已经在服务端保留上文，重发全量会让它回「用户重复查询」。
+  let start = 0;
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    if (msgs[i]?.role === 'assistant') { start = i + 1; break; }
+  }
+  const deltaMsgs = msgs.slice(start).filter((m) => m?.role !== 'system' && m?.role !== 'developer');
+  const compactProto = toolProtocol(specs, { compact: true, forced });
+  const delta = [
+    compactProto ? `<工具协议>\n${compactProto}</工具协议>` : '',
+    dialogBlock(deltaMsgs),
+  ].filter(Boolean).join('\n\n');
+
+  return { full, delta: delta || full, hasTools: specs.length > 0 };
+}
+
+function tryJson(s) {
+  try { return JSON.parse(s); } catch {}
+  // 模型常在最后一个元素后多给一个逗号
+  try { return JSON.parse(s.replace(/,\s*([}\]])/g, '$1')); } catch {}
+  return null;
+}
+
+/**
+ * 豆包网页的模型知道自己工作在一个 /home/.../chats/<id> 沙箱里，会把用户给的相对路径
+ * 补成沙箱绝对路径（实测 "src" → "/home/user/Doubao/chats/3845.../src"）。
+ * 这个前缀在客户端机器上毫无意义，直接在参数里剥掉。
+ */
+const SANDBOX_RE = /^\/home\/[^/\s]+\/[^/\s]+\/chats\/\d+/i;
+
+function scrubSandbox(v, depth = 0) {
+  if (depth > 4) return v;
+  if (typeof v === 'string') {
+    const s = v.replace(SANDBOX_RE, '');
+    return s === '' ? '.' : s;
+  }
+  if (Array.isArray(v)) return v.map((x) => scrubSandbox(x, depth + 1));
+  if (v && typeof v === 'object') {
+    const o = {};
+    for (const k of Object.keys(v)) o[k] = scrubSandbox(v[k], depth + 1);
+    return o;
+  }
+  return v;
+}
+
+function normCalls(d) {
+  if (!d) return null;
+  let arr = null;
+  if (Array.isArray(d)) arr = d;
+  else if (Array.isArray(d.tool_calls)) arr = d.tool_calls;
+  else if (Array.isArray(d.calls)) arr = d.calls;
+  else if (d.name && (d.arguments || d.args || d.parameters)) arr = [d];
+  if (!arr || !arr.length) return null;
+  const out = [];
+  for (const c of arr) {
+    const fn = c?.function || c || {};
+    const name = String(fn.name || c?.name || '').trim();
+    if (!name) continue;
+    let args = fn.arguments ?? c?.arguments ?? c?.args ?? c?.parameters ?? {};
+    if (typeof args === 'string') args = tryJson(args) ?? {};
+    if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+    out.push({ name, arguments: JSON.stringify(scrubSandbox(args)) });
+  }
+  return out.length ? out : null;
+}
+
+/** 从模型正文里把工具调用 JSON 挖出来；挖不到返回 null（当作普通回答） */
+/** 解析 @@RUN@@ 指令名 {...} @@END@@（豆包网页不认 tool_calls，用中性词避开它的内置工具） */
+function parseRunCalls(s) {
+  const re = /@@RUN@@\s*([\s\S]*?)(?:@@END@@|$)/g;
+  const out = [];
+  let m;
+  while ((m = re.exec(s))) {
+    const body = m[1].trim();
+    const one = /^([A-Za-z_][\w.:-]*)\s*(\{[\s\S]*\})$/.exec(body);
+    if (one) {
+      const args = tryJson(one[2]) ?? {};
+      out.push({ name: one[1], arguments: JSON.stringify(args) });
+      continue;
+    }
+    const calls = normCalls(tryJson(body));
+    if (calls) out.push(...calls);
+  }
+  return out.length ? out : null;
+}
+
+function parseToolCalls(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  const marked = parseRunCalls(s);
+  if (marked) return marked;
+  const cands = [];
+  const fenceRe = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  let m;
+  while ((m = fenceRe.exec(s))) cands.push(m[1].trim());
+  const a = s.indexOf('{');
+  const b = s.lastIndexOf('}');
+  if (a >= 0 && b > a) cands.push(s.slice(a, b + 1));
+  cands.push(s);
+  for (const c of cands) {
+    const calls = normCalls(tryJson(c));
+    if (calls) return calls;
+  }
+  return null;
+}
+
+/** 调用 JSON 之前的解释性文字留着当 content，JSON 本身不塞给客户端 */
+function stripCallText(text, calls) {
+  const s = String(text || '').trim();
+  if (!calls || !s) return '';
+  const mk = s.indexOf('@@RUN@@');
+  const cut = mk >= 0 ? mk : s.indexOf('{');
+  return cut > 0 ? s.slice(0, cut).trim() : '';
+}
+
+function openAiToolCalls(calls) {
+  const base = Date.now().toString(36);
+  return calls.map((c, i) => ({
+    id: `call_${base}${i}`,
+    type: 'function',
+    function: { name: c.name, arguments: c.arguments },
+  }));
+}
+
 /**
  * 把「已经聚合好的完整回答」拆成 OpenAI 的 SSE 帧。
  *
@@ -920,7 +1192,17 @@ function writeJsonAsSse(res, body, entry, headers) {
   emit({ role: 'assistant' }, null);
   if (msg.reasoning_content) emit({ reasoning_content: msg.reasoning_content }, null);
   if (msg.content) emit({ content: msg.content }, null);
-  emit({}, 'stop');
+  const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  if (calls.length) {
+    // 工具调用一次性整条发：arguments 是 JSON 字符串，从中间截断客户端会解析失败。
+    // 每个调用带递增的 index，客户端据此区分同名工具的多次调用。
+    calls.forEach((c, i) => emit({
+      tool_calls: [{ index: i, id: c.id, type: 'function', function: c.function }],
+    }, null));
+    emit({}, 'tool_calls');
+  } else {
+    emit({}, 'stop');
+  }
   res.end('data: [DONE]\n\n');
 }
 
@@ -947,8 +1229,16 @@ async function handleCompletions(req, res, rawBody) {
   }
   if (wantsAntigravity(payload, requested) && !antigravityLoggedIn()) {
     const failed = authFailed('antigravity');
-    log('WARN', `拦截 Antigravity 请求：${failed ? '已失效/不可用' : '未登录'}`);
-    return openAiError(res, 401, failed ? failed.message : ANTIGRAVITY_LOGIN_HINT, 'antigravity_not_logged_in');
+    // 「账号地区不开放」和「凭据过期」是两件事：前者重新登录一点用都没有。
+    // 返回码和 type 分开，客户端/用户才不会又去扫一遍码。
+    const regionBlocked = Boolean(failed && /UNSUPPORTED_LOCATION|地区|不支持的国家/.test(failed.message));
+    log('WARN', `拦截 Antigravity 请求：${regionBlocked ? '账号地区不支持' : (failed ? '已失效/不可用' : '未登录')}`);
+    return openAiError(
+      res,
+      regionBlocked ? 403 : 401,
+      failed ? failed.message : ANTIGRAVITY_LOGIN_HINT,
+      regionBlocked ? 'antigravity_location_unsupported' : 'antigravity_not_logged_in',
+    );
   }
   const rawList = candidates(requested, payload.models);
   if (!rawList.length) {
@@ -995,7 +1285,24 @@ async function handleCompletions(req, res, rawBody) {
       if (isDoubao || isAg) {
         const t0 = Date.now();
         try {
-          const d = isAg ? await antigravityChat(payload, entry.model) : await doubaoChat(lastUserText(payload), entry.model, doubaoSessionCtx(payload));
+          // 豆包网页版没有 function calling：客户端发的 tools 折成提示词协议，
+          // 再把模型吐出的 JSON 解析回标准 tool_calls（Antigravity 走原生协议，不在这条路上）。
+          const useTools = isDoubao && payload?.tool_choice !== 'none';
+          const tp = useTools ? buildDoubaoPrompt(payload) : null;
+          const d = isAg
+            ? await antigravityChat(payload, entry.model)
+            : await doubaoChat(tp ? tp.delta : lastUserText(payload), entry.model, {
+              ...doubaoSessionCtx(payload), fullText: tp?.full || '',
+            });
+          const calls = tp?.hasTools ? parseToolCalls(d.answer) : null;
+          const message = calls
+            ? {
+              role: 'assistant',
+              content: stripCallText(d.answer, calls) || null,
+              tool_calls: openAiToolCalls(calls),
+            }
+            : { role: 'assistant', content: d.answer || '' };
+          if (d.thinking) message.reasoning_content = d.thinking;
           // 真出话了：之前记的失效（可能是网络不通、换了节点）作废，状态回到可用。
           if (isAg && AUTH_FAILED.delete('antigravity')) {
             saveAuthFailed();
@@ -1006,7 +1313,7 @@ async function handleCompletions(req, res, rawBody) {
             body: JSON.stringify({
               id: `chatcmpl-${isAg ? 'ag' : 'doubao'}-` + Date.now(), object: 'chat.completion',
               created: Math.floor(Date.now() / 1000), model: entry.model,
-              choices: [{ index: 0, message: { role: 'assistant', content: d.answer || '' }, finish_reason: 'stop' }],
+              choices: [{ index: 0, message, finish_reason: calls ? 'tool_calls' : 'stop' }],
             }),
             ms: Date.now() - t0,
           };
@@ -1015,7 +1322,8 @@ async function handleCompletions(req, res, rawBody) {
           // Antigravity 的凭据被上游否掉（401/403）或整片地区不开放时，把状态记成「已失效」：
           // 面板与 /health 才会显示真实情况，而不是一直挂着「已登录」。
           if (isAg && /401|403|授权失效|地区不可用|UNSUPPORTED_LOCATION/.test(e.message)) {
-            markAuthFailed('antigravity', e.message, 401);
+            // 地区限制记 403，凭据失效记 401：面板和客户端靠它区分「该换号」还是「该重登」
+            markAuthFailed('antigravity', e.message, /UNSUPPORTED_LOCATION|地区/.test(e.message) ? 403 : 401);
           }
           // 429 / 授权失效要按真实类别回，否则会被当成 5xx 重试到别家（用户看到的是别家回答）
           const code = /429|额度已用完/.test(e.message) ? 429
@@ -1837,7 +2145,7 @@ async function handleAdminApi(req, res, route) {
     if (route === '/admin/api/inject') {
       const provider = String(body.provider || '').trim();
       if (!['orcaterm', 'doubao', 'antigravity'].includes(provider)) throw new Error('未知平台：' + provider);
-      const cur = CFG.inject[provider] || { enabled: true, rotate: [], inject: ['auto'] };
+      const cur = CFG.inject[provider] || { enabled: false, rotate: [], inject: ['auto'] };
       const next = { ...cur };
       if (body.enabled !== undefined) next.enabled = Boolean(body.enabled);
       if (Array.isArray(body.rotate)) {

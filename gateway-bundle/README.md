@@ -143,6 +143,8 @@ launchctl kickstart -k gui/$(id -u)/ai.wbgateway.openrouter-free
 
 **限流与风控。** `710022002` / `710022004` / `710012001` 会标成 `accountWide`，整组冷却 30 分钟并在本轮跳过同 provider，避免反复触发。登录器与桥接的 stderr/stdout 都落到 `doubao-login.log` / `orcaterm-login.log`，排错先看这两个。
 
+**豆包怎么调工具。** 网页版没有 `function calling`，`tools` 字段上游不认。网关把工具签名压成 `- name(a:string, b?:number) — 描述`（一行一个）写进提示词，约定模型只用一行 `@@RUN@@ 指令名 {"参数":"值"} @@END@@` 表达调用意图，拿回回答后解析成标准 `tool_calls`；流式发 `delta.tool_calls` + `finish_reason: "tool_calls"`，客户端执行完把 `role:tool` 结果回传，下一轮接着来。两个坑：豆包会把自己沙箱的工作目录（`/home/user/Doubao/chats/<id>`）补进参数，返回前统一剥掉；模型不按格式输出时退化成普通文本，不影响聊天。
+
 ## 质量分组
 
 `tier.sh` 切换，改完自动重载并打印队列。

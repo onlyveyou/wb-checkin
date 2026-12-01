@@ -71,7 +71,7 @@ export default function OrcaTermPanel({
         setAutoLock(next.autoLock !== false);
         if (next.inject && typeof next.inject === "object") {
           setInject({
-            enabled: next.inject.enabled !== false,
+            enabled: next.inject.enabled === true,
             rotate: Array.isArray(next.inject.rotate) ? next.inject.rotate : [],
             inject: next.inject.inject?.length ? next.inject.inject : ["auto"],
           });

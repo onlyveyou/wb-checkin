@@ -12,6 +12,8 @@ mod axdrive;
 #[path = "axdrive_windows.rs"]
 mod axdrive;
 mod antigravity;
+// 内置网关配置的增量合并：升级时把模板新增的免费渠道/模型补进用户配置。
+mod config_merge;
 mod credits;
 mod doubao;
 mod ferry;
@@ -21,6 +23,8 @@ mod localai;
 mod logs;
 #[cfg(target_os = "macos")]
 mod menubar;
+// WorkBuddy 模型清单的兜底清理：渠道没开启，就不该在列表里留下它的模型。
+mod models;
 mod oauth;
 mod orcaterm;
 mod paths;
@@ -1260,6 +1264,12 @@ async fn freehub_inject_state() -> Value {
     freehub::inject_state().await
 }
 
+/// 自定义模型的总开关：关掉就把这套渠道的条目从 WorkBuddy 摘掉，打开再写回。
+#[tauri::command]
+async fn freehub_set_inject_all(enabled: bool) -> Result<Value, String> {
+    freehub::set_inject_all(enabled)
+}
+
 #[tauri::command]
 #[allow(non_snake_case)]
 async fn freehub_set_inject(
@@ -1563,6 +1573,10 @@ fn quit_app(app: AppHandle) {
     // app.exit 不会触发 ExitRequested，退出钩子在这里不会跑；
     // 不显式停一次，sidecar 会被过继给 launchd 继续占着 41980。
     ferry::stop_blocking();
+    // 国际版摆渡同时也是「退出即摘模型」：8799 没了，WorkBuddy 里就不该再挂着它。
+    wbai::shutdown();
+    // 兜底：sidecar 若没来得及自己摘（收到信号到退出之间被杀），这里补一刀。
+    models::prune_local_ferries();
     app.exit(0);
 }
 
@@ -1774,6 +1788,9 @@ pub fn run() {
             if let Ok(resource_dir) = app.handle().path().resource_dir() {
                 std::thread::spawn(move || freehub::bootstrap_on_launch(&resource_dir));
             }
+            // 巡查「已经死掉的渠道」并摘掉它在 WorkBuddy 里的模型：崩溃、强杀、
+            // 旧版本残留都靠这一遍收干净。延迟 2 分钟起步，避开自动拉起的启动窗口。
+            models::spawn_watchdog();
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -1876,6 +1893,7 @@ pub fn run() {
             freehub_inject_models,
             freehub_inject_state,
             freehub_set_inject,
+            freehub_set_inject_all,
             ferry_import,
             ferry_selection,
             ferry_set_proxy,
@@ -1909,10 +1927,25 @@ pub fn run() {
         // 而 macOS 的 ⟩退出 / AppleScript `quit` 走 NSApp terminate，只发 `Exit`。
         // 实测只接前者时，退出后子进程仍活着并握着端口。`stop_blocking` 是幂等的。
         match event {
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            tauri::RunEvent::ExitRequested { .. } => {
+                // 只停服务、**不**摘模型：这个事件在「关窗」时也会来，而关窗只是
+                // 收起到菜单栏，摆渡还在跑。真正的清理放在下面的 Exit。
                 ferry::stop_blocking();
-                // 国际版摆渡是进程内的任务，退出时一并 abort，否则端口会留到下次上电。
                 wbai::stop_blocking();
+                // 但 stop_blocking 是会把 sidecar 带走的。服务真的没了、条目还挂着，
+                // 用户在 WorkBuddy 里选中的就是一条死链 —— 交给巡查按端口实际情况判断：
+                // 端口还在就原样保留，端口没了才摘。放后台线程，别卡住退出流程。
+                std::thread::spawn(|| {
+                    let _ = models::prune_dead();
+                });
+            }
+            tauri::RunEvent::Exit => {
+                ferry::stop_blocking();
+                // 进程真要没了：8799 随之消失，models.json 里的条目必须一起摘掉，
+                // 否则下次 WorkBuddy 单独启动时选中「国际 · xxx」就是一条死链。
+                wbai::shutdown();
+                // sidecar 可能没等到 SIGTERM 就被杀，41980 的条目在这里兜底。
+                models::prune_local_ferries();
             }
             _ => {}
         }

@@ -62,7 +62,7 @@ export default function AntigravityPanel({
       setState(next);
       if (!next.offline && next.inject && typeof next.inject === "object") {
         setInject({
-          enabled: next.inject.enabled !== false,
+          enabled: next.inject.enabled === true,
           rotate: Array.isArray(next.inject.rotate) ? next.inject.rotate : [],
           inject: next.inject.inject?.length ? next.inject.inject : ["auto"],
         });

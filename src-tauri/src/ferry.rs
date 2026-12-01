@@ -511,6 +511,9 @@ pub async fn stop() -> Result<Value, String> {
             }
         }
         let _ = fs::remove_file(enabled_marker());
+        // sidecar 自己摘条目是「尽力而为」：被 kill -9、启动半途失败都摘不掉。
+        // 用户点了停止就是不要这条渠道，这里补一刀把 41980 的条目真正清掉。
+        let _ = crate::models::prune_port(PORT);
         return Ok(json!({
             "running": false,
             "phase": "stopped",
@@ -529,6 +532,7 @@ pub async fn stop() -> Result<Value, String> {
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_file(enabled_marker());
+    let _ = crate::models::prune_port(PORT);
     Ok(json!({ "running": false, "phase": "stopped", "message": "已停止" }))
 }
 
@@ -640,6 +644,9 @@ pub fn logs(lines: usize) -> Value {
 /// 应用启动时的自动拉起：只有用户上次主动开过（`enabled` 标记还在）才启动。
 pub fn autostart_on_launch() {
     if !enabled_marker().exists() {
+        // 上次不是「开着的时候退出」的：顺手把残留条目清掉。老版本停摆渡时不清模型，
+        // 升级上来会停在「服务没跑、模型还挂着」的状态，选一次就是连接失败。
+        let _ = crate::models::prune_port(PORT);
         return;
     }
     tauri::async_runtime::spawn(async {
@@ -647,6 +654,10 @@ pub fn autostart_on_launch() {
             // 自动拉起失败不应该影响签到主流程，只留一条日志。
             let _ = open_append_private(log_file())
                 .and_then(|mut file| writeln!(file, "[autostart] {error}"));
+            // 起不来（端口被占、sidecar 缺文件）时 41980 并不存在，模型不能继续挂在
+            // WorkBuddy 里。删掉标记免得每次开机白试一遍，用户想用时自己再点启动。
+            let _ = fs::remove_file(enabled_marker());
+            let _ = crate::models::prune_port(PORT);
         }
     });
 }

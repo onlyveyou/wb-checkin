@@ -1,4 +1,4 @@
-//! 本地 AI 监控：探活 llama.cpp 推理后端与按需网关，读 SMC 温度，跟随运行日志。
+//! 本地 AI 监控：探活 llama.cpp 推理后端、ComfyUI 与按需网关，读 SMC 温度，跟随运行日志。
 //!
 //! 移植自 `ai_status_dashboard.py`，但改成进程内实现：不再依赖 Python 解释器，
 //! 也不再额外起一个常驻的本地 HTTP 服务——后者没有鉴权，同机任何进程或网页都能调用。
@@ -6,12 +6,14 @@
 //! 探活口径（2026-09-16 定案，勿改）：
 //! - 按需网关**只做 TCP 探测，绝不发 HTTP**：任何请求都会把它唤醒，触发 9~29 秒冷启动；
 //! - 文本 / 视觉后端直连 `/v1/models` 与 `/slots`；
+//! - ComfyUI 直连 `/system_stats` 与 `/queue`（2026-12-01 加，`kind == "comfyui"`）；
 //! - 三态 ready / cold（网关空闲，属设计内行为，不是故障）/ down。
 //!
 //! 服务清单有两个来源（2026-10-30 加）：
-//! - **配置**：`local_ai.services`，默认三条。按需网关这类扫不到的只能写在这里；
-//! - **自动发现**：扫 `ps` 找正在运行的 `llama-server`，按端口去重后补进清单。
-//!   配置是默认假设，本机事实以进程为准 —— 多起来的后端不该看不见。
+//! - **配置**：`local_ai.services`，默认四条（网关 / 文本 / 视觉 / ComfyUI）。
+//!   按需网关这类扫不到的只能写在这里；
+//! - **自动发现**：扫 `ps` 找正在运行的 `llama-server` 与 ComfyUI（`python main.py`），
+//!   按端口去重后补进清单。配置是默认假设，本机事实以进程为准 —— 多起来的后端不该看不见。
 //!   自动发现的服务一定正在运行，所以对它们做 HTTP 探活是安全的。
 //!
 //! 未部署本地 AI 的机器上，本模块同样可用：探测会如实返回「没有服务在听」，
@@ -82,15 +84,32 @@ async fn http_json(port: u16, path: &str) -> Option<Value> {
 // 探活
 // ---------------------------------------------------------------------------
 
+/// 服务的探测方式。`kind` 为空时按 `tcp_only` 推断，与 `paths::normalize_kind` 保持同一口径
+/// （配置在 `paths::load_config` 里已经归一化过，这里只是给直接构造的结构体兜底）。
+fn kind_of(service: &LocalAiService) -> &str {
+    let kind = service.kind.trim();
+    if !kind.is_empty() {
+        return kind;
+    }
+    if service.tcp_only {
+        "gateway"
+    } else {
+        "llama"
+    }
+}
+
 async fn probe_service(service: &LocalAiService) -> Value {
     let mut out = json!({
         "key": service.key,
         "port": service.port,
         "name": service.name,
         "desc": service.desc,
+        "kind": kind_of(service),
         "tcpOnly": service.tcp_only,
         "model": Value::Null,
         "tasks": [],
+        // 非 llama.cpp 的补充信息（ComfyUI 的版本 / 设备 / 队列）。llama 服务为 null。
+        "meta": Value::Null,
     });
 
     if service.tcp_only {
@@ -105,9 +124,19 @@ async fn probe_service(service: &LocalAiService) -> Value {
         return out;
     }
 
-    let Some(models) = http_json(service.port, "/v1/models").await else {
+    match kind_of(service) {
+        "comfyui" => fill_comfy(&mut out, service.port).await,
+        _ => fill_llama(&mut out, service.port).await,
+    }
+
+    out
+}
+
+/// llama.cpp：`/v1/models` 给模型名，`/slots` 给正在跑的槽位。
+async fn fill_llama(out: &mut Value, port: u16) {
+    let Some(models) = http_json(port, "/v1/models").await else {
         out["state"] = json!("down");
-        return out;
+        return;
     };
     out["state"] = json!("ready");
 
@@ -126,7 +155,7 @@ async fn probe_service(service: &LocalAiService) -> Value {
         out["model"] = json!(short);
     }
 
-    if let Some(slots) = http_json(service.port, "/slots")
+    if let Some(slots) = http_json(port, "/slots")
         .await
         .and_then(|value| value.as_array().cloned())
     {
@@ -153,8 +182,92 @@ async fn probe_service(service: &LocalAiService) -> Value {
             .collect();
         out["tasks"] = json!(tasks);
     }
+}
 
-    out
+/// ComfyUI：`/system_stats` 给版本与设备，`/queue` 给当前队列。
+///
+/// 两者任一可用就算活着：老版本没有 `/system_stats`，而某些部署会关掉队列查询。
+/// 都拿不到才判 down —— 端口在听但两个接口都不认，说明 8188 上跑的不是 ComfyUI。
+///
+/// 队列**不塞进统一的 tasks 表**：那张表的列是 prompt tokens / 缓存命中，
+/// 是 llama.cpp 的语义，ComfyUI 的条目全填 `—` 只会制造噪音。队列信息放在
+/// `meta` 里，由卡片自己展示。
+async fn fill_comfy(out: &mut Value, port: u16) {
+    let (stats, queue) = tokio::join!(
+        http_json(port, "/system_stats"),
+        http_json(port, "/queue"),
+    );
+    if stats.is_none() && queue.is_none() {
+        out["state"] = json!("down");
+        return;
+    }
+    out["state"] = json!("ready");
+
+    let mut meta = serde_json::Map::new();
+
+    if let Some(stats) = stats.as_ref() {
+        if let Some(version) = stats
+            .pointer("/system/comfyui_version")
+            .and_then(Value::as_str)
+        {
+            meta.insert("version".to_string(), json!(version));
+        }
+
+        if let Some(device) = stats
+            .get("devices")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+        {
+            if let Some(name) = device.get("name").and_then(Value::as_str) {
+                meta.insert("device".to_string(), json!(name));
+            }
+            // MPS 上 vram_total 常为 0，退回 torch 口径；两个都为 0 就不显示
+            let total = pick_num(device, &["vram_total", "torch_vram_total"]);
+            let free = pick_num(device, &["vram_free", "torch_vram_free"]);
+            if total > 0 {
+                meta.insert("vramTotal".to_string(), json!(total));
+            }
+            if free > 0 {
+                meta.insert("vramFree".to_string(), json!(free));
+            }
+        }
+    }
+
+    if let Some(queue) = queue.as_ref() {
+        let running = queue
+            .get("queue_running")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let pending = queue
+            .get("queue_pending")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        meta.insert("queueRunning".to_string(), json!(running.len()));
+        meta.insert("queuePending".to_string(), json!(pending.len()));
+
+        // 队列项形如 `[序号, prompt_id, prompt, extra_data, outputs]`。
+        // 只留 prompt_id 前 8 位，界面用它确认「确实是它在动」。
+        if let Some(id) = running
+            .first()
+            .and_then(|item| item.as_array())
+            .and_then(|fields| fields.get(1))
+            .and_then(Value::as_str)
+        {
+            meta.insert("current".to_string(), json!(id.chars().take(8).collect::<String>()));
+        }
+    }
+
+    out["meta"] = Value::Object(meta);
+}
+
+/// 依次尝试几个数值字段，返回第一个大于 0 的；都没有则 0。
+fn pick_num(value: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .filter_map(|key| value.get(*key).and_then(Value::as_u64))
+        .find(|number| *number > 0)
+        .unwrap_or(0)
 }
 
 /// 并发跑所有服务的探活。串行在「某个端口被占住不响应」时会累加成 3 倍超时。
@@ -180,8 +293,8 @@ async fn probe_all(services: &[LocalAiService]) -> Vec<Value> {
             by_key.remove(&service.key).unwrap_or_else(|| {
                 json!({
                     "key": service.key, "port": service.port, "name": service.name,
-                    "desc": service.desc, "tcpOnly": service.tcp_only,
-                    "state": "down", "model": Value::Null, "tasks": [],
+                    "desc": service.desc, "kind": kind_of(service), "tcpOnly": service.tcp_only,
+                    "state": "down", "model": Value::Null, "tasks": [], "meta": Value::Null,
                 })
             })
         })
@@ -189,18 +302,20 @@ async fn probe_all(services: &[LocalAiService]) -> Vec<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// 自动发现：本机正在运行的 llama-server
+// 自动发现：本机正在运行的 llama-server 与 ComfyUI
 //
-// 配置里的三条是「默认假设」，不是本机事实。用户可能还有别的后端在跑
-// （多个模型并行、临时起的第二个 server），这些只在进程命令行里，配置里没有。
+// 配置里的四条是「默认假设」，不是本机事实。用户可能还有别的后端在跑
+// （多个模型并行、临时起的第二个 server、非默认端口的 ComfyUI），这些只在
+// 进程命令行里，配置里没有。
 //
 // 只扫进程，不猜端口、不发任何请求：
-// - `ps` 输出里带 `llama-server` 的进程才算候选，别的进程一律不看；
-// - 端口只认 `--port` / `--port=N`，模型只认 `--model` / `-m`，别名只认 `--alias` / `-a`；
+// - llama.cpp：可执行文件名完全等于 `llama-server`；端口只认 `--port` / `--port=N`，
+//   模型只认 `--model` / `-m`，别名只认 `--alias` / `-a`；
+// - ComfyUI：`python main.py` 且命令行里出现 `comfyui`；端口只认 `--port`，缺省 8188；
 // - 绑在非 loopback 地址上的不纳入监控（监控只看本机）。
 //
 // 扫出来的服务一定正在运行，所以对它们做 HTTP 探活是安全的 —— 不像按需网关，
-// 这些是已经起好的 llama-server，`/v1/models` 只是一次普通查询。
+// 这些是已经起好的后端，`/v1/models`、`/system_stats` 都只是一次普通查询。
 // ---------------------------------------------------------------------------
 
 /// 进程扫描的缓存时长。状态轮询最快 2 秒一次，每次都 fork 一个 `ps` 不值当。
@@ -275,13 +390,89 @@ fn parse_llama_command(command: &str) -> Option<LocalAiService> {
         port,
         name: alias.unwrap_or_else(|| "llama.cpp 后端".to_string()),
         desc: model.unwrap_or_else(|| "本机进程自动发现".to_string()),
+        kind: "llama".to_string(),
         // 进程正在跑，HTTP 探活不会产生副作用
         tcp_only: false,
     })
 }
 
+/// 命令行是否是 ComfyUI 进程。
+///
+/// ComfyUI 没有独立可执行文件，它是 `python main.py`。三个条件同时成立才算：
+/// 解释器名以 `python` 开头、参数里有 `main.py`、命令行里出现 `comfyui`。
+/// 只认其中之一的话，任何 Python 服务都可能被误纳进来。
+fn is_comfy_process(command: &str) -> bool {
+    if !command.to_ascii_lowercase().contains("comfyui") {
+        return false;
+    }
+
+    let mut has_python = false;
+    let mut has_main = false;
+    for token in command.split_whitespace() {
+        let base = token.rsplit('/').next().unwrap_or(token);
+        let base = base.rsplit('\\').next().unwrap_or(base);
+        if base.to_ascii_lowercase().starts_with("python") {
+            has_python = true;
+        }
+        if base == "main.py" {
+            has_main = true;
+        }
+    }
+
+    has_python && has_main
+}
+
+/// `--listen` 的取值。ComfyUI 允许裸 `--listen`（等于绑 0.0.0.0），
+/// 所以不能像 `--host` 那样直接取下一个 token —— 那会把紧接着的 `--port`
+/// 当成地址，误判成「绑在外部地址上」而把整条服务丢掉。
+fn comfy_listen_host<'a>(args: &[&'a str]) -> Option<&'a str> {
+    for (index, arg) in args.iter().enumerate() {
+        if let Some(rest) = arg.strip_prefix("--listen=") {
+            return Some(rest);
+        }
+        if *arg == "--listen" {
+            return match args.get(index + 1) {
+                Some(next) if !next.starts_with('-') => Some(next),
+                // 裸 `--listen` 绑 0.0.0.0，含 loopback，仍算本机
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 从一行命令行里解析出一个 ComfyUI 服务。端口缺省 8188。
+fn parse_comfy_command(command: &str) -> Option<LocalAiService> {
+    if !is_comfy_process(command) {
+        return None;
+    }
+    let args: Vec<&str> = command.split_whitespace().collect();
+
+    if let Some(host) = comfy_listen_host(&args) {
+        if !is_loopback_host(host) {
+            return None;
+        }
+    }
+
+    let port = arg_value(&args, &["--port"])
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(8188);
+    if port == 0 {
+        return None;
+    }
+
+    Some(LocalAiService {
+        key: format!("auto-comfy-{port}"),
+        port,
+        name: "ComfyUI".to_string(),
+        desc: "本机进程自动发现".to_string(),
+        kind: "comfyui".to_string(),
+        tcp_only: false,
+    })
+}
+
 #[cfg(unix)]
-fn scan_llama_processes() -> Vec<LocalAiService> {
+fn scan_local_ai_processes() -> Vec<LocalAiService> {
     let Ok(output) = Command::new("ps")
         .args(["-axo", "command="])
         .stdin(Stdio::null())
@@ -298,7 +489,7 @@ fn scan_llama_processes() -> Vec<LocalAiService> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for line in text.lines() {
-        let Some(service) = parse_llama_command(line) else {
+        let Some(service) = parse_llama_command(line).or_else(|| parse_comfy_command(line)) else {
             continue;
         };
         // 同一端口只留一条：`ps` 里可能出现包装进程与真正的 server 各一行
@@ -314,7 +505,7 @@ fn scan_llama_processes() -> Vec<LocalAiService> {
 /// Windows 上拿不到可靠的全命令行（`tasklist` 不给参数），直接不发现。
 /// 配置里的服务仍照常探活，功能不受影响。
 #[cfg(not(unix))]
-fn scan_llama_processes() -> Vec<LocalAiService> {
+fn scan_local_ai_processes() -> Vec<LocalAiService> {
     Vec::new()
 }
 
@@ -334,7 +525,7 @@ fn discovered_services() -> Vec<LocalAiService> {
         }
     }
 
-    let fresh = scan_llama_processes();
+    let fresh = scan_local_ai_processes();
     *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }
@@ -843,6 +1034,7 @@ pub async fn detect() -> Value {
                 "key": service.key,
                 "port": service.port,
                 "name": service.name,
+                "kind": kind_of(service),
                 "tcpOnly": service.tcp_only,
                 "listening": listening.get(&service.port).copied().unwrap_or(false),
             })
@@ -863,6 +1055,7 @@ pub async fn detect() -> Value {
                 "port": service.port,
                 "name": service.name,
                 "desc": service.desc,
+                "kind": service.kind,
                 "inConfig": services.iter().any(|item| item.port == service.port),
             })
         })
@@ -1052,7 +1245,19 @@ mod tests {
             port,
             name: key.to_string(),
             desc: String::new(),
+            kind: if tcp_only { "gateway" } else { "llama" }.to_string(),
             tcp_only,
+        }
+    }
+
+    fn comfy_service(port: u16) -> LocalAiService {
+        LocalAiService {
+            key: "comfyui".to_string(),
+            port,
+            name: "ComfyUI".to_string(),
+            desc: String::new(),
+            kind: "comfyui".to_string(),
+            tcp_only: false,
         }
     }
 
@@ -1170,13 +1375,127 @@ mod tests {
     }
 
     #[test]
-    fn default_config_monitors_gateway_text_and_vision() {
+    fn default_config_monitors_gateway_text_vision_and_comfyui() {
         let services = LocalAiConfig::default().services;
-        assert_eq!(services.len(), 3);
+        assert_eq!(services.len(), 4);
         assert_eq!(services[0].port, 8080);
         assert!(services[0].tcp_only, "默认配置里网关必须是 TCP-only");
+        assert_eq!(services[0].kind, "gateway");
         assert!(!services[1].tcp_only && !services[2].tcp_only);
         assert_eq!((services[1].port, services[2].port), (8081, 18080));
+        assert_eq!(services[3].port, 8188);
+        assert_eq!(services[3].kind, "comfyui");
+        assert!(!services[3].tcp_only, "ComfyUI 要发 HTTP 才能拿到队列");
+    }
+
+    // --- ComfyUI：命令行解析 ---
+
+    #[test]
+    fn parses_comfyui_command_with_default_and_explicit_port() {
+        let explicit = "/opt/venv/bin/python3.12 /Users/x/ComfyUI/main.py --port 8189 --listen 127.0.0.1";
+        let found = parse_comfy_command(explicit).expect("应识别为 ComfyUI");
+        assert_eq!(found.port, 8189);
+        assert_eq!(found.kind, "comfyui");
+        assert_eq!(found.key, "auto-comfy-8189");
+
+        let default_port = "python /Users/x/ComfyUI/main.py --listen";
+        let found = parse_comfy_command(default_port).expect("裸 --listen 也算本机");
+        assert_eq!(found.port, 8188, "没写 --port 时用 ComfyUI 的默认端口");
+    }
+
+    #[test]
+    fn bare_listen_flag_does_not_swallow_the_next_argument() {
+        // 裸 `--listen` 后面紧跟 `--port`：不能把 "--port" 当成监听地址
+        let cmd = "python /Users/x/ComfyUI/main.py --listen --port 8190";
+        let found = parse_comfy_command(cmd).expect("裸 --listen 不应导致整条服务被丢掉");
+        assert_eq!(found.port, 8190);
+    }
+
+    #[test]
+    fn comfyui_bound_to_a_lan_address_is_skipped() {
+        let cmd = "python /Users/x/ComfyUI/main.py --listen 192.168.1.20 --port 8188";
+        assert!(parse_comfy_command(cmd).is_none(), "对外暴露的不纳入本机监控");
+    }
+
+    #[test]
+    fn unrelated_python_servers_are_not_mistaken_for_comfyui() {
+        // 没有 comfyui 字样
+        assert!(parse_comfy_command("python /Users/x/gateway/main.py --port 8080").is_none());
+        // 有 comfyui 字样但不是 python main.py（比如只是路径里带这个词的编辑器）
+        assert!(parse_comfy_command("/Applications/Some.app/Contents/MacOS/helper --watch comfyui").is_none());
+    }
+
+    // --- ComfyUI：探活 ---
+
+    /// 起一个只认 `/system_stats` 与 `/queue` 的假 ComfyUI，用完 abort。
+    async fn fake_comfy() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应能绑定端口");
+        let port = listener.local_addr().expect("应能取到地址").port();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0u8; 2048];
+                let size = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..size]).to_string();
+
+                let body = if request.starts_with("GET /system_stats") {
+                    r#"{"system":{"os":"posix","comfyui_version":"0.3.45"},"devices":[{"name":"mps","type":"mps","vram_total":0,"vram_free":0,"torch_vram_total":68719476736,"torch_vram_free":51539607552}]}"#
+                } else if request.starts_with("GET /queue") {
+                    r#"{"queue_running":[[0,"9f2c1ab0deadbeef",{},{},[]]],"queue_pending":[[1,"aaa",{},{},[]],[2,"bbb",{},{},[]]]}"#
+                } else {
+                    ""
+                };
+
+                let response = if body.is_empty() {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn comfy_probe_reports_version_device_and_queue() {
+        let (port, handle) = fake_comfy().await;
+        let status = probe_service(&comfy_service(port)).await;
+
+        assert_eq!(status["state"], json!("ready"));
+        assert_eq!(status["kind"], json!("comfyui"));
+        assert_eq!(status["meta"]["version"], json!("0.3.45"));
+        assert_eq!(status["meta"]["device"], json!("mps"));
+        // vram_total 为 0 时退回 torch 口径
+        assert_eq!(status["meta"]["vramTotal"], json!(68719476736u64));
+        assert_eq!(status["meta"]["vramFree"], json!(51539607552u64));
+        assert_eq!(status["meta"]["queueRunning"], json!(1));
+        assert_eq!(status["meta"]["queuePending"], json!(2));
+        assert_eq!(status["meta"]["current"], json!("9f2c1ab0"), "只留前 8 位");
+        assert!(
+            status["tasks"].as_array().expect("tasks 应为数组").is_empty(),
+            "ComfyUI 的队列不混进 llama.cpp 的任务表"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn comfy_state_is_down_when_port_is_closed() {
+        let port = free_port();
+        assert_eq!(probe_service(&comfy_service(port)).await["state"], json!("down"));
     }
 
     #[test]

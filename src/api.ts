@@ -443,6 +443,10 @@ export const freehubInjectModels = () => invoke<string>("freehub_inject_models")
 
 export const freehubInjectState = () => invoke<InjectConfig>("freehub_inject_state");
 
+/** 自定义模型的总开关：关掉立刻摘条目，打开按各平台原状态写回。 */
+export const freehubSetInjectAll = (enabled: boolean) =>
+  invoke<{ ok: boolean; enabled: boolean; message: string }>("freehub_set_inject_all", { enabled });
+
 export const freehubSetInject = (
   provider: "orcaterm" | "doubao" | "antigravity",
   patch: { enabled?: boolean; rotate?: string[]; inject?: string[] },

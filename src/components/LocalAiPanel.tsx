@@ -4,6 +4,7 @@ import type {
   AppConfig,
   LocalAiConfig,
   LocalAiDetect,
+  LocalAiServiceStatus,
   LocalAiState,
   LocalAiStatus,
   LocalAiTemps,
@@ -46,6 +47,29 @@ function formatBytes(size: number): string {
 
 function formatTemp(value: number | null | undefined): string {
   return value == null ? "--" : `${value.toFixed(1)}°C`;
+}
+
+function formatVram(bytes: number | undefined): string | null {
+  if (!bytes || bytes <= 0) {
+    return null;
+  }
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)}G`;
+}
+
+/** ComfyUI 卡片的次行：版本 · 设备 · 显存。meta 缺失时退回服务自带的描述。 */
+function comfyLine(service: LocalAiServiceStatus): string {
+  const meta = service.meta;
+  if (!meta) {
+    return service.desc;
+  }
+  const total = formatVram(meta.vramTotal);
+  const free = formatVram(meta.vramFree);
+  const parts = [
+    meta.version ? `v${meta.version}` : null,
+    meta.device ?? null,
+    total ? `显存 ${total}${free ? `（空闲 ${free}）` : ""}` : null,
+  ].filter(Boolean) as string[];
+  return parts.length > 0 ? parts.join(" · ") : service.desc;
 }
 
 /** 温度分档：<60 正常 / 60–75 偏热 / >75 高温。读不到时不给判定，免得误报。 */
@@ -285,7 +309,7 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
             ? `${listening.map((item) => `${item.port}`).join(" / ")} 端口在监听`
             : "没有端口在监听",
           extra.length > 0
-            ? `另有 ${extra.length} 个 llama-server 进程（${extra.map((item) => item.port).join(" / ")}）不在配置里，启用后会一并显示`
+            ? `另有 ${extra.length} 个后端进程（${extra.map((item) => item.port).join(" / ")}）不在配置里，启用后会一并显示`
             : null,
           detect.logDirExists
             ? `日志目录存在，共 ${detect.logFiles} 个文件`
@@ -308,7 +332,7 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
       <div className="panel ai-intro">
         <div className="ai-intro-title">本地 AI 监控未启用</div>
         <div className="ai-intro-hint">
-          启用后可查看本机 llama.cpp 推理后端与按需网关的实时状态、CPU / GPU 温度和运行日志。
+          启用后可查看本机 llama.cpp 推理后端、ComfyUI 与按需网关的实时状态、CPU / GPU 温度和运行日志。
           这个功能是为部署了本地 AI 的机器准备的：在没有部署的电脑上保持关闭即可，
           关闭状态下后端不做任何探测。
         </div>
@@ -337,26 +361,38 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
 
       <div className="ai-cards">
         <TempsCard temps={status?.temps} />
-        {(status?.services ?? []).map((service) => (
-          <div className="ai-card" key={service.key}>
-            <div className="ai-card-title">
-              <span className={`ai-state-dot ${service.state}`} />
-              {service.name}
+        {(status?.services ?? []).map((service) => {
+          const meta = service.meta;
+          const busy = (meta?.queueRunning ?? 0) > 0;
+          return (
+            <div className="ai-card" key={service.key}>
+              <div className="ai-card-title">
+                <span className={`ai-state-dot ${service.state}`} />
+                {service.name}
+              </div>
+              <div className="ai-card-values">
+                <span className={`pill ${STATE_TONE[service.state]}`}>
+                  {STATE_TEXT[service.state]}
+                </span>
+                <span className="pill">:{service.port}</span>
+                {service.tcpOnly && <span className="pill">仅 TCP 探测</span>}
+                {service.source === "auto" && <span className="pill">自动发现</span>}
+                {service.tasks.length > 0 && (
+                  <span className="pill ok">{service.tasks.length} 个任务</span>
+                )}
+                {service.kind === "comfyui" && meta && (
+                  <span className={busy ? "pill ok" : "pill"}>
+                    {meta.queueRunning ?? 0} 运行 / {meta.queuePending ?? 0} 等待
+                  </span>
+                )}
+                {busy && meta?.current && <span className="pill">#{meta.current}</span>}
+              </div>
+              <div className="ai-card-desc">
+                {service.kind === "comfyui" ? comfyLine(service) : service.model ?? service.desc}
+              </div>
             </div>
-            <div className="ai-card-values">
-              <span className={`pill ${STATE_TONE[service.state]}`}>
-                {STATE_TEXT[service.state]}
-              </span>
-              <span className="pill">:{service.port}</span>
-              {service.tcpOnly && <span className="pill">仅 TCP 探测</span>}
-              {service.source === "auto" && <span className="pill">自动发现</span>}
-              {service.tasks.length > 0 && (
-                <span className="pill ok">{service.tasks.length} 个任务</span>
-              )}
-            </div>
-            <div className="ai-card-desc">{service.model ?? service.desc}</div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="section-head">

@@ -180,6 +180,14 @@
           "maxIn": 262144,
           "maxOut": 8192,
           "image": false
+        },
+        "openrouter/free": {
+          "maxIn": 200000,
+          "maxOut": 32768
+        },
+        "particle-ai/particle-1:free": {
+          "maxIn": 1048576,
+          "maxOut": 32768
         }
       }
     },
@@ -485,6 +493,19 @@
       "tier": "",
       "note": "Antigravity · 未登录（面板点 Google 登录）",
       "timeoutMs": 180000
+    },
+    "pollinations": {
+      "endpoint": "https://text.pollinations.ai/openai",
+      "allowNoKey": true,
+      "proxy": "",
+      "timeoutMs": 60000,
+      "note": "2026-12-01 实测：无需 Key，直连 1.2s、代理 0.8s；流式与工具调用均通。匿名限 1 次/45 秒/IP。模型 openai-fast（别名 openai / gpt-oss / gpt-oss-20b）。",
+      "limits": {
+        "openai-fast": {
+          "maxIn": 131072,
+          "maxOut": 32768
+        }
+      }
     }
   },
   "tiers": {
@@ -565,7 +586,10 @@
       "modelscope::mistralai/Mistral-Large-Instruct-2407",
       "modelscope::Qwen/Qwen3.5-27B",
       "modelscope::Qwen/Qwen3.5-122B-A10B",
-      "modelscope::Qwen/Qwen3.5-397B-A17B"
+      "modelscope::Qwen/Qwen3.5-397B-A17B",
+      "pollinations::openai-fast",
+      "openrouter::openrouter/free",
+      "openrouter::particle-ai/particle-1:free"
     ],
     "orcaterm": [
       "orcaterm::auto"
@@ -605,7 +629,7 @@
   },
   "inject": {
     "orcaterm": {
-      "enabled": true,
+      "enabled": false,
       "rotate": [
         "TokenHub/deepseek-v4.1-flash",
         "TokenHub/deepseek-v4-flash",
@@ -621,7 +645,7 @@
       ]
     },
     "doubao": {
-      "enabled": true,
+      "enabled": false,
       "rotate": [
         "doubao",
         "doubao-turbo"
@@ -631,7 +655,7 @@
       ]
     },
     "antigravity": {
-      "enabled": true,
+      "enabled": false,
       "rotate": [],
       "inject": [
         "auto"

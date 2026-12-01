@@ -805,13 +805,16 @@ export async function doubaoChat(text, model = 'doubao', ctx = {}) {
   await ensureGuard().catch(() => {});
   const key = String(ctx?.key || '');
   const count = Number(ctx?.count);
+  const full = String(ctx?.fullText || '').trim();
   let convId = pickConversation(key, count);
-  let out = await runOnce(text, model, convId);
+  // 复用同一条豆包对话时只发本轮增量：上文豆包自己存着，重发全量会被判成
+  // 「用户重复查询，此前已完成答复」。新开对话才需要全量（含工具协议）。
+  let out = await runOnce(convId ? text : (full || text), model, convId);
   // 复用的对话里回空：豆包对「已经问过的内容」会只回状态帧、不吐正文。
   // 换一条新对话再问一次，比把空串当成正常回答回给客户端要好。
   if (!out.answer && !out.thinking && convId) {
     console.error('[doubao] 复用会话空回答，改用新会话重试');
-    out = await runOnce(text, model, '');
+    out = await runOnce(full || text, model, '');
     convId = '';
   }
   recordUsage(model, out);

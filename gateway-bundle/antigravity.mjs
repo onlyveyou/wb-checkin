@@ -53,6 +53,8 @@ const API_CLIENT = 'google-cloud-sdk vscode_cloudshelleditor/0.1';
 const CLIENT_METADATA = JSON.stringify({ ideType: 'IDE_UNSPECIFIED', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' });
 // token 提前 2 分钟换新的，避免边界上 401
 const REFRESH_AHEAD_MS = 120000;
+// loadCodeAssist 返回的可用套餐，onboardUser 要照着报（free-tier 已经可能不在列表里）
+let LAST_TIER_ID = 'free-tier';
 
 /** fetchAvailableModels 拿不到时的兜底清单（模型以接口返回为准，这里只是别让面板空着） */
 export const ANTIGRAVITY_MODELS = [
@@ -75,9 +77,55 @@ function setLoginStatus(state, extra = {}) {
   try { writeFileSync(LOGIN_STATUS, JSON.stringify({ state, at: Date.now(), ...extra }, null, 2)); } catch {}
 }
 
+/**
+ * 系统代理兜底。
+ *
+ * 用户换个节点是在 Clash / 系统设置里点的，不会去 config.json 里再抄一遍。
+ * 只认配置的话，网关永远直连 —— 症状是 HTTP 0「连不上 Google」，而浏览器里
+ * 一切正常，用户会以为是账号或代码坏了（2026-11-26 实际踩过）。
+ */
+let sysProxyCache = { at: 0, value: '' };
+export function systemProxy() {
+  if (Date.now() - sysProxyCache.at < 30000) return sysProxyCache.value;
+  let value = process.env.HTTPS_PROXY || process.env.https_proxy
+    || process.env.HTTP_PROXY || process.env.http_proxy || '';
+  if (!value) {
+    try {
+      if (process.platform === 'darwin') {
+        // 输出形如 `HTTPSEnable : 1 / HTTPSProxy : 127.0.0.1 / HTTPSPort : 10808`
+        const out = spawnSync('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 3000 }).stdout || '';
+        const pick = (enable, host, port, scheme) => {
+          if (!new RegExp(`${enable}\\s*:\\s*1`).test(out)) return '';
+          const h = (out.match(new RegExp(`${host}\\s*:\\s*(\\S+)`)) || [])[1];
+          const p = (out.match(new RegExp(`${port}\\s*:\\s*(\\d+)`)) || [])[1];
+          return h && p ? `${scheme}${h}:${p}` : '';
+        };
+        value = pick('HTTPSEnable', 'HTTPSProxy', 'HTTPSPort', 'http://')
+          || pick('HTTPEnable', 'HTTPProxy', 'HTTPPort', 'http://')
+          || pick('SOCKSEnable', 'SOCKSProxy', 'SOCKSPort', 'socks5h://');
+      } else if (process.platform === 'win32') {
+        const out = spawnSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+          { encoding: 'utf8', timeout: 3000 }).stdout || '';
+        if (/ProxyEnable\s+REG_DWORD\s+0x1/i.test(out)) {
+          const raw = (out.match(/ProxyServer\s+REG_SZ\s*(\S+)/i) || [])[1];
+          // 可能是 `127.0.0.1:10808`，也可能是 `http=..;https=..` 的按协议写法
+          if (raw) {
+            const byScheme = /https=([^;\s]+)/i.exec(raw)?.[1] || /http=([^;\s]+)/i.exec(raw)?.[1];
+            const picked = byScheme || raw;
+            value = /^[a-z]+:\/\//i.test(picked) ? picked : `http://${picked}`;
+          }
+        }
+      }
+    } catch { /* 探测失败就当没配，走直连 */ }
+  }
+  sysProxyCache = { at: Date.now(), value };
+  return value;
+}
+
 function proxyOf(cfg = readCfg()) {
-  // 没单独配就走 Gemini 渠道那条代理（同一个 Google 域名，用户已经填过一次了）
-  return cfg.providers?.antigravity?.proxy || cfg.antigravity?.proxy || cfg.providers?.gemini?.proxy || '';
+  // 优先级：Antigravity 自己的 → Gemini 的（同一个 Google 域名）→ 系统代理
+  return cfg.providers?.antigravity?.proxy || cfg.antigravity?.proxy
+    || cfg.providers?.gemini?.proxy || systemProxy() || '';
 }
 
 function curlJson(url, { method = 'POST', headers = {}, body = null, proxy = '', timeoutSec = 40 } = {}) {
@@ -371,7 +419,9 @@ export async function antigravityLoginFlow() {
         cfg.antigravity.models = cfg.antigravity.models?.length ? cfg.antigravity.models : [];
         cfg.inject = cfg.inject || {};
         cfg.inject.antigravity = {
-          enabled: true,
+          // 登录成功不等于「要写进 WorkBuddy」：沿用原来的开关，没设过就是关，
+          // 免得只是登一个号，模型列表里就多出一串。
+          enabled: cfg.inject.antigravity?.enabled ?? false,
           rotate: cfg.inject.antigravity?.rotate || [],
           inject: cfg.inject.antigravity?.inject?.length ? cfg.inject.antigravity.inject : ['auto'],
         };
@@ -430,26 +480,34 @@ async function loadCodeAssist(token) {
     // code 0 = curl 根本没连上（国内直连 Google 必超时）：这是网络/代理问题，不是授权问题，
     // 报成「请重新登录」会让用户反复扫码，扫多少次都没用。
     const err = new Error(r?.code === 0
-      ? `连不上 Google（${detail}）：请给 Antigravity 配代理，或在「自定义模型」里把 Gemini 渠道的代理填上（会复用）`
+      ? `连不上 Google（${detail}）：网关已经自动读取系统代理（${systemProxy() || '未检测到'}），如果还是不通，在「自定义模型」里给 Gemini 渠道填一个代理，Antigravity 会复用`
       : `loadCodeAssist 失败：${detail}`);
     err.code = r?.code === 0 ? 'NETWORK' : 'UPSTREAM';
     throw err;
   }
   const j = r.json || {};
-  // 地区限制：HTTP 200，但账号/出口 IP 所在地区不开放。这是上游政策，重新登录不会有任何变化。
+  // 地区限制：HTTP 200，但账号关联的国家/地区不在开放名单。这是 Google 的账号归属地，
+  // 不是出口 IP —— 换代理节点一点用都没有（2026-11-26 实测：出口已在美国洛杉矶，
+  // 账号是中国区，照样 UNSUPPORTED_LOCATION）。别再让用户去折腾节点。
   const blocked = (j.ineligibleTiers || [])
     .find((t) => String(t?.reasonCode || '') === 'UNSUPPORTED_LOCATION');
   if (blocked) {
-    const err = new Error('Antigravity 当前地区不可用：上游明确返回 UNSUPPORTED_LOCATION'
-      + '（账号或出口 IP 所在地区不开放）。这不是登录问题，重新登录也一样；'
-      + '需要换到受支持地区的代理节点，或改用自定义模型 / 豆包等其它渠道。');
+    const err = new Error('Antigravity 判的是「Google 账号关联的国家/地区」，不是出口 IP。'
+      + '中国大陆、中国香港、中国澳门都不在开放名单内，所以换代理节点没有用。'
+      + '要真正用上：把账号的关联国家改到支持地区（美国、日本、新加坡、韩国、中国台湾等），'
+      + '或换一个在这些地区注册的账号；改地区会影响 Google Play 余额、付款资料与订阅，请自行判断。'
+      + '在此之前请用自定义模型或豆包。');
     err.code = 'UNSUPPORTED_LOCATION';
     throw err;
   }
   const proj = j.cloudaicompanionProject;
   const project = typeof proj === 'string' ? proj : (proj?.id || '');
   const tier = j.paidTier?.id || j.currentTier?.id || '';
-  return { project, tier, raw: j };
+  // 上游现在可能只给 standard-tier（free-tier 直接列进 ineligibleTiers），
+  // 写死 'free-tier' 去 onboard 会 400。以 allowedTiers 为准。
+  const allowed = Array.isArray(j.allowedTiers) ? j.allowedTiers : [];
+  LAST_TIER_ID = allowed.find((t) => t?.isDefault)?.id || allowed[0]?.id || LAST_TIER_ID;
+  return { project, tier, tierId: LAST_TIER_ID, raw: j };
 }
 
 /** free tier 账号第一次调用需要 onboard 出一个 project */
@@ -471,7 +529,7 @@ async function ensureProject(token) {
   }
   // onboardUser：返回长任务，最多等 30 秒
   const r = await apiCall('onboardUser', {
-    tierId: 'free-tier',
+    tierId: LAST_TIER_ID,
     metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' },
   }, { timeoutSec: 40 });
   if (r?.code === 200) {
@@ -801,7 +859,7 @@ export function antigravityStream(payload, model, onEvent) {
         // 一个字都没收到、curl 又非 0 退出 = 根本没连上（DNS / 代理 / 超时）
         if (exitCode) {
           return finish(new Error(`连不上 Google（curl 退出码 ${exitCode}）：`
-            + '请检查 Antigravity 的代理设置（国内直连必超时）'));
+            + `当前代理 ${systemProxy() || '未检测到（网关已自动尝试系统代理）'}，国内直连必超时，请在「自定义模型」里给 Gemini 渠道填一个代理`));
         }
       }
       finish(null);

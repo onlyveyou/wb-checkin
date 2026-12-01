@@ -50,7 +50,8 @@ export default function ModelInjectPicker({
   onSave: (next: InjectEntry) => void | Promise<void>;
   children?: React.ReactNode;
 }) {
-  const [enabled, setEnabled] = useState(entry.enabled !== false);
+  // 默认「关」：没拿到网关状态、或老配置里没有这个字段，都按不写处理。
+  const [enabled, setEnabled] = useState(entry.enabled === true);
   const [rotate, setRotate] = useState<string[]>(entry.rotate || []);
   const [inject, setInject] = useState<string[]>(entry.inject?.length ? entry.inject : ["auto"]);
   /** 让「点了到底有没生效」一眼可见：写入中 / 已写入 / 失败原因 */
@@ -65,7 +66,7 @@ export default function ModelInjectPicker({
   const key = `${entry.enabled}|${(entry.rotate || []).join(",")}|${(entry.inject || []).join(",")}`;
   useEffect(() => {
     if (Date.now() < localUntil.current) return;
-    setEnabled(entry.enabled !== false);
+    setEnabled(entry.enabled === true);
     setRotate(entry.rotate || []);
     setInject(entry.inject?.length ? entry.inject : ["auto"]);
     // eslint-disable-next-line react-hooks/exhaustive-deps

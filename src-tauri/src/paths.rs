@@ -146,12 +146,34 @@ pub struct LocalAiService {
     pub name: String,
     #[serde(default)]
     pub desc: String,
+    /// 用哪套接口探活：
+    /// - `gateway` 只验端口（配合 `tcp_only`）
+    /// - `llama` llama.cpp 的 `/v1/models` + `/slots`
+    /// - `comfyui` ComfyUI 的 `/system_stats` + `/queue`
+    ///
+    /// 留空时按 `tcp_only` 推断（见 `normalize_kind`）：旧版本写下的配置里没有这个
+    /// 字段，反序列化后为空，靠推断就能还原出原本的语义。
+    #[serde(default)]
+    pub kind: String,
     /// 只做 TCP 探测、绝不发 HTTP。
     ///
     /// 按需网关空闲时会自动关停，任何 HTTP 请求都会把它唤醒并触发 9~29 秒的冷启动。
     /// 探活本身不该有副作用，所以网关这类服务只验端口是否在听。
     #[serde(default)]
     pub tcp_only: bool,
+}
+
+/// `kind` 缺省时的推断规则。旧配置没有这个字段，`tcp_only` 是当时唯一的线索。
+fn normalize_kind(kind: &str, tcp_only: bool) -> String {
+    let trimmed = kind.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if tcp_only {
+        "gateway".to_string()
+    } else {
+        "llama".to_string()
+    }
 }
 
 /// 本地 AI 监控的开关与路径。全部路径字段支持 `~` 前缀。
@@ -188,6 +210,10 @@ pub fn smctemp_candidates(configured: &str) -> Vec<PathBuf> {
     out
 }
 
+/// 2026-12 之前内置默认清单的端口。只用于识别「没被改动过」的老配置，
+/// 别拿它当当前默认值 —— 当前默认见 `default_local_ai_services`。
+const LEGACY_AI_PORTS: [u16; 3] = [8080, 8081, 18080];
+
 fn default_local_ai_services() -> Vec<LocalAiService> {
     vec![
         LocalAiService {
@@ -195,6 +221,7 @@ fn default_local_ai_services() -> Vec<LocalAiService> {
             port: 8080,
             name: "按需网关 (统一入口)".to_string(),
             desc: "空闲 300s 自动关停，请求时自动拉起（冷启动 9-29s）".to_string(),
+            kind: "gateway".to_string(),
             tcp_only: true,
         },
         LocalAiService {
@@ -202,6 +229,7 @@ fn default_local_ai_services() -> Vec<LocalAiService> {
             port: 8081,
             name: "文本后端".to_string(),
             desc: "分级/翻译主力".to_string(),
+            kind: "llama".to_string(),
             tcp_only: false,
         },
         LocalAiService {
@@ -209,6 +237,16 @@ fn default_local_ai_services() -> Vec<LocalAiService> {
             port: 18080,
             name: "视觉后端".to_string(),
             desc: "验证码 / 画面理解".to_string(),
+            kind: "llama".to_string(),
+            tcp_only: false,
+        },
+        // ComfyUI 不是 llama.cpp，探活走它自己的接口；默认端口 8188。
+        LocalAiService {
+            key: "comfyui".to_string(),
+            port: 8188,
+            name: "ComfyUI".to_string(),
+            desc: "图像生成工作流".to_string(),
+            kind: "comfyui".to_string(),
             tcp_only: false,
         },
     ]
@@ -216,8 +254,27 @@ fn default_local_ai_services() -> Vec<LocalAiService> {
 
 impl LocalAiConfig {
     /// 收敛非法值：端口为 0 的服务没有意义，直接剔掉；服务列表为空时回落到默认。
+    ///
+    /// 另外处理一次老配置的迁移：旧版本的 `services` 里没有 `kind` 字段，
+    /// 反序列化后整份清单的 `kind` 全为空。这种情况下把内置默认清单**只补不删**
+    /// 地并进来，老用户升级后才看得见新增的监控目标（如 ComfyUI）。
+    /// 一旦在新版本保存过一次，`kind` 就有值了，此后完全以用户配置为准 ——
+    /// 用户删掉的条目不会被复活。
     pub fn normalized(&self) -> Self {
-        let services: Vec<LocalAiService> = self
+        // 迁移只认「没被改动过」的老配置：端口全部落在旧版默认清单里，
+        // 且没有一个 kind。用户自己加过端口（比如第二个 llama-server）就说明
+        // 这份清单是定制过的，不该被默认项插队。
+        let legacy = !self.services.is_empty()
+            && self
+                .services
+                .iter()
+                .all(|service| service.kind.trim().is_empty())
+            && self
+                .services
+                .iter()
+                .all(|service| LEGACY_AI_PORTS.contains(&service.port));
+
+        let mut services: Vec<LocalAiService> = self
             .services
             .iter()
             .filter(|service| service.port > 0)
@@ -226,19 +283,26 @@ impl LocalAiConfig {
                 port: service.port,
                 name: service.name.trim().to_string(),
                 desc: service.desc.trim().to_string(),
+                kind: normalize_kind(&service.kind, service.tcp_only),
                 tcp_only: service.tcp_only,
             })
             .collect();
+
+        if services.is_empty() {
+            services = default_local_ai_services();
+        } else if legacy {
+            for service in default_local_ai_services() {
+                if !services.iter().any(|existing| existing.port == service.port) {
+                    services.push(service);
+                }
+            }
+        }
 
         Self {
             enabled: self.enabled,
             log_dir: self.log_dir.trim().to_string(),
             smctemp_path: self.smctemp_path.trim().to_string(),
-            services: if services.is_empty() {
-                default_local_ai_services()
-            } else {
-                services
-            },
+            services,
         }
     }
 }
@@ -277,6 +341,15 @@ fn default_auto_growth() -> bool {
 /// 需要自己去设置里勾，免得四个数字默认就把菜单栏撑满。
 fn default_menubar_items() -> Vec<String> {
     vec!["net".to_string(), "disk".to_string()]
+}
+
+/// 自定义模型（免费渠道网关）默认**不**向 WorkBuddy 注入。
+///
+/// 口径：没有显式打开就不往 WorkBuddy 里写模型。总开关打开时才有条目，
+/// 关掉（默认）时一律摘干净 —— 网关照常跑，面板里的渠道/key/测速都还能用，
+/// 只是模型列表里看不到这套渠道。
+fn default_freehub_inject() -> bool {
+    false
 }
 
 /// 新建会话前默认切到的免费模型。
@@ -330,6 +403,13 @@ pub struct AppConfig {
     /// 客户端程序路径（Windows 上是 exe，macOS 上是 .app）。留空 = 自动探测。
     #[serde(default)]
     pub client_app_path: String,
+    /// 自定义模型（免费渠道网关 :8901）是否把模型写进 WorkBuddy 的 `models.json`。
+    ///
+    /// **关掉不等于停网关**：网关照常跑，面板里的渠道、key、测速都还能用，
+    /// 只是不往 WorkBuddy 的模型列表里放条目。关掉时已有的条目会立刻摘掉，
+    /// 巡查（`models.rs`）也会把它当成「没开启」处理，防止别处又写回来。
+    #[serde(default = "default_freehub_inject")]
+    pub freehub_inject: bool,
 }
 
 impl AppConfig {
@@ -346,6 +426,7 @@ impl AppConfig {
             free_model: self.free_model.trim().to_string(),
             client_auth_file: self.client_auth_file.trim().to_string(),
             client_app_path: self.client_app_path.trim().to_string(),
+            freehub_inject: self.freehub_inject,
         }
     }
 }
@@ -362,6 +443,7 @@ impl Default for AppConfig {
             free_model: default_free_model(),
             client_auth_file: String::new(),
             client_app_path: String::new(),
+            freehub_inject: default_freehub_inject(),
         }
     }
 }
@@ -474,16 +556,58 @@ mod tests {
     fn local_ai_defaults_to_off_and_keeps_legacy_configs_loading() {
         let config = AppConfig::default();
         assert!(!config.local_ai.enabled, "本地 AI 监控默认必须关闭");
-        assert_eq!(config.local_ai.services.len(), 3, "默认监控三个服务");
+        assert_eq!(config.local_ai.services.len(), 4, "默认监控四个服务");
         assert_eq!(config.local_ai.services[0].port, 8080);
         assert!(config.local_ai.services[0].tcp_only, "网关只能做 TCP 探测");
+        assert_eq!(config.local_ai.services[3].kind, "comfyui");
 
         // 旧版本的 config.json 没有 local_ai 字段，升级后必须仍能解析且保持关闭。
         let legacy = r#"{"auto_enabled": true, "backup_hour": 9, "backup_minute": 30}"#;
         let parsed: AppConfig = serde_json::from_str(legacy).expect("旧配置应仍可解析");
         assert!(!parsed.local_ai.enabled);
-        assert_eq!(parsed.local_ai.services.len(), 3);
+        assert_eq!(parsed.local_ai.services.len(), 4);
         assert_eq!((parsed.backup_hour, parsed.backup_minute), (9, 30));
+        // 自定义模型的总开关同理：旧配置里没有这个字段，默认必须是「关」——
+        // 沿用「没打开就不配置」的口径，要用的人在面板里显式打开。
+        assert!(!parsed.freehub_inject, "旧配置升级后自定义模型默认不注入");
+    }
+
+    #[test]
+    fn legacy_service_list_gains_comfyui_without_losing_its_own_entries() {
+        // 旧版本保存出来的清单：三条默认项，没有 kind 字段
+        let raw = r#"{"enabled": true, "services": [
+            {"key": "gateway", "port": 8080, "name": "按需网关", "tcp_only": true},
+            {"key": "text", "port": 8081, "name": "文本后端", "desc": "分级/翻译主力"},
+            {"key": "vision", "port": 18080, "name": "视觉后端"}
+        ]}"#;
+        let parsed: LocalAiConfig = serde_json::from_str(raw).expect("旧配置应可解析");
+        let fixed = parsed.normalized();
+
+        assert_eq!(fixed.services.len(), 4, "应补上 ComfyUI 一条");
+        assert_eq!(fixed.services[0].kind, "gateway", "tcp_only 的老条目推断成网关");
+        assert_eq!(fixed.services[1].kind, "llama");
+        assert_eq!(fixed.services[1].desc, "分级/翻译主力", "用户填的描述必须原样保留");
+        assert!(fixed
+            .services
+            .iter()
+            .any(|service| service.kind == "comfyui" && service.port == 8188));
+        assert!(fixed.enabled, "开关不能被迁移改动");
+
+        // 幂等：迁移过一次之后，再归一化不应该继续加东西
+        let again = fixed.normalized();
+        assert_eq!(again.services.len(), 4);
+    }
+
+    #[test]
+    fn customized_service_list_does_not_get_default_entries_back() {
+        // 用户在新版本里删掉了 ComfyUI 并保存：条目自身带 kind，不能再被补回来
+        let raw = r#"{"enabled": true, "services": [
+            {"key": "text", "port": 8081, "name": "文本后端", "kind": "llama", "tcp_only": false}
+        ]}"#;
+        let parsed: LocalAiConfig = serde_json::from_str(raw).expect("应可解析");
+        let fixed = parsed.normalized();
+        assert_eq!(fixed.services.len(), 1, "定制过的清单不该被默认项插队");
+        assert_eq!(fixed.services[0].kind, "llama");
     }
 
     #[test]
@@ -514,7 +638,7 @@ mod tests {
     fn empty_service_list_falls_back_to_defaults() {
         let raw = r#"{"services": []}"#;
         let parsed: LocalAiConfig = serde_json::from_str(raw).expect("应可解析");
-        assert_eq!(parsed.normalized().services.len(), 3);
+        assert_eq!(parsed.normalized().services.len(), 4);
     }
 
     #[test]

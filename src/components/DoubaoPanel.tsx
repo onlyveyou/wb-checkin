@@ -63,7 +63,7 @@ export default function DoubaoPanel({
         setAutoCheckin(next.autoCheckin !== false);
         if (next.inject && typeof next.inject === "object") {
           setInject({
-            enabled: next.inject.enabled !== false,
+            enabled: next.inject.enabled === true,
             rotate: next.inject.rotate?.length ? next.inject.rotate : FALLBACK.rotate,
             inject: next.inject.inject?.length ? next.inject.inject : ["auto"],
           });

@@ -314,7 +314,9 @@ fn ensure_installed_windows(resource_dir: &Path) -> Result<bool, String> {
         }
         copy_file(&src_cfg, &cfg, false)?;
     }
+    // 与 macOS 分支一致：升级时补齐模板新增的渠道/模型，失败则不写 marker 以便下次重试。
     if version_changed {
+        merge_builtin_config(&bundle, &dir, &cfg)?;
         std::fs::write(&marker, version)
             .map_err(|error| format!("写版本标记失败：{error}"))?;
     }
@@ -330,6 +332,64 @@ fn same_content(src: &Path, dst: &Path) -> bool {
     match (std::fs::read(src), std::fs::read(dst)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
+    }
+}
+
+/// 把内置模板里本地缺失的渠道/模型合并进用户配置。
+///
+/// `ensure_installed` 只在首装时复制 config.json，之后升级只覆盖脚本 —— 模板里新增的
+/// 免费渠道 / 模型老用户永远拿不到。这里补上这一环，规则见 `config_merge` 模块：
+/// 只增不改、幂等、不产生悬空 tier 项、`_removed` 里列出的渠道跳过。
+///
+/// 失败返回 Err 而不是吞掉：调用方会因此不写 `.bundle-version`，下次启动自动重试，
+/// 磁盘满 / 权限问题修好之后能自愈，不需要用户手动删 marker。
+fn merge_builtin_config(bundle: &Path, dir: &Path, cfg: &Path) -> Result<(), String> {
+    let local_text = match std::fs::read_to_string(cfg) {
+        Ok(text) => text,
+        Err(_) => return Ok(()), // 读不到就不动它，交给首装逻辑处理
+    };
+    let mut local: Value = match serde_json::from_str(&local_text) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[freehub] local config unparsable, merge skipped: {error}");
+            return Ok(());
+        }
+    };
+    let template_text = std::fs::read_to_string(bundle.join("config.json"))
+        .map_err(|error| format!("读取内置模板失败：{error}"))?;
+    let template: Value = serde_json::from_str(&template_text)
+        .map_err(|error| format!("解析内置模板失败：{error}"))?;
+
+    let report = crate::config_merge::merge_seed(&mut local, &template);
+    if !report.changed() {
+        return Ok(());
+    }
+
+    // 先备份再原子替换：合并一旦写坏，用户会丢 apiKey / cookie。
+    let backup = dir.join("config.json.bak-merge");
+    if let Err(error) = std::fs::copy(cfg, &backup) {
+        eprintln!("[freehub] config backup before merge failed (continue): {error}");
+    }
+
+    let tmp = dir.join("config.json.tmp");
+    let written = serde_json::to_string_pretty(&local)
+        .map_err(|error| error.to_string())
+        .and_then(|text| std::fs::write(&tmp, text + "\n").map_err(|e| e.to_string()))
+        .and_then(|_| std::fs::rename(&tmp, cfg).map_err(|e| e.to_string()));
+    match written {
+        Ok(()) => {
+            eprintln!(
+                "[freehub] builtin config merged: +{} providers, +{} models, +{} queue entries",
+                report.providers_added.len(),
+                report.models_added.len(),
+                report.tiers_added.len()
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("写入合并结果失败：{error}"))
+        }
     }
 }
 
@@ -409,7 +469,10 @@ pub fn ensure_installed(resource_dir: &Path) -> Result<bool, String> {
             std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| format!("设置配置权限失败：{}", error))?;
         }
+        // 升级时把模板新增的渠道/模型补进用户配置。首装时本地就是模板，合并为空操作。
+        // 合并出错就不写 marker：下次启动重走升级分支即可重试，磁盘满/权限修好即自愈。
         if version_changed {
+            merge_builtin_config(&bundle, &dir, &cfg)?;
             std::fs::write(&marker, version)
                 .map_err(|error| format!("写版本标记失败：{}", error))?;
         }
@@ -657,8 +720,9 @@ fn model_entry(provider: &str, model: &str, name: &str) -> Value {
 
 /// 读 config.json 里某个平台的注入计划：`(启用, 要写进 models.json 的模型列表)`
 fn inject_plan(cfg: &Value, provider: &str) -> (bool, Vec<String>) {
-    // 老配置没有 inject 节点：OrcaTerm / 豆包默认开、Antigravity 登录后才开
-    let default_enabled = provider != "antigravity";
+    // 老配置没有 inject 节点：一律按「不开」处理。没显式打开就不写 models.json，
+    // 打开这件事只由用户在面板里做，登录成功也不替用户做决定。
+    let default_enabled = false;
     let node = cfg.get("inject").and_then(|v| v.get(provider));
     let enabled = node
         .and_then(|v| v.get("enabled"))
@@ -679,6 +743,52 @@ fn inject_plan(cfg: &Value, provider: &str) -> (bool, Vec<String>) {
         models.push("auto".to_string());
     }
     (enabled, models)
+}
+
+/// 网关记下的「上游明确拒过这份凭据」的渠道，值是凭据指纹。
+///
+/// 面板说「已登录」不等于能用：cookie 过期、账号地区不开放，上游回了 401/403，
+/// 而 refresh_token 还在。这种情况下把它写进 models.json，用户选中就是一句
+/// 「鉴权失败」，比列表里没有这个模型更让人困惑。
+fn auth_failed_channels() -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(gateway_dir().join(".auth-failed.json")) else {
+        return out;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    if let Some(map) = value.as_object() {
+        for (kind, record) in map {
+            if let Some(fp) = record.get("fp").and_then(Value::as_str) {
+                out.insert(kind.clone(), fp.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 与网关 `credFp()` 同一算法（字符数 + FNV-1a 32 位），用来判断凭据是否换过。
+fn cred_fp(value: &str) -> String {
+    let mut hash: u32 = 2_166_136_261;
+    for unit in value.chars() {
+        hash ^= unit as u32;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("{}-{hash:x}", value.chars().count())
+}
+
+/// 取渠道当前凭据，顺序与网关 `credOf()` 一致。
+fn provider_credential(cfg: &Value, provider: &str) -> String {
+    let node = cfg.pointer(&format!("/providers/{provider}")).cloned().unwrap_or(Value::Null);
+    for key in ["cookie", "refresh_token", "apiKey"] {
+        if let Some(text) = node.get(key).and_then(Value::as_str) {
+            if !text.is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 /// models.json 的真实结构：历史版本是纯数组，新版可能包成 `{"models":[...]}`。
@@ -767,8 +877,37 @@ fn write_inject_status(result: &Result<String, String>, path: &Path, count: usiz
 /// - 平台下的模型勾选决定写哪些，默认只有「自动轮换」一个；
 /// - 其余渠道的模型条目一个不动；每次真正改动前都备份原文件。
 pub fn inject_workbuddy_models() -> Result<String, String> {
+    // 总开关关闭时先按 url 把这条端口上的条目整套摘掉；打开时先把上次存下的贴回去。
+    //
+    // 下面 inner 的清理是按 provider 前缀 / vendor 匹配的，只覆盖 orcaterm / doubao /
+    // antigravity 三个网页平台；自填 key 的那十几家渠道写进去的条目 id 就是上游模型名
+    // （`auto`、`gemini/...`），没有前缀可认，只有 url 里的 :8901 能判定归属。
+    // 所以这两个方向都得走 models 模块：关的时候存一份再删，开的时候原样贴回 ——
+    // 否则关一次开关，那十几条就再也造不出来了。
+    let master_off = !crate::paths::load_config().freehub_inject;
+    let stash = crate::models::stash_path();
+    let restored = if master_off {
+        0
+    } else {
+        crate::models::restore_stash(&stash)
+    };
+    let pruned = if master_off {
+        crate::models::detach_port(PORT)
+    } else {
+        Vec::new()
+    };
     match inject_workbuddy_models_inner() {
         Ok((message, path, count)) => {
+            let mut message = message;
+            if !pruned.is_empty() {
+                message = format!(
+                    "{message}；已摘掉 {} 条指向 :{PORT} 的条目（重新打开时原样恢复）",
+                    pruned.len()
+                );
+            }
+            if restored > 0 {
+                message = format!("{message}；已贴回 {restored} 条上次关掉时暂存的条目");
+            }
             write_inject_status(&Ok(message.clone()), &path, count);
             Ok(message)
         }
@@ -777,6 +916,36 @@ pub fn inject_workbuddy_models() -> Result<String, String> {
             Err(error)
         }
     }
+}
+
+/// 这一轮要写哪些平台。总开关关闭时返回空清单：清理那一步照做（把旧条目摘掉），
+/// 写入这一段一条都不执行。
+///
+/// 单独抽出来是为了能直接测「关掉 = 一个都不写」，而不是靠读真实 models.json 去推断。
+fn inject_targets(global: bool) -> &'static [(&'static str, &'static str)] {
+    if global {
+        PROVIDERS
+    } else {
+        &[]
+    }
+}
+
+/// 自定义模型的总开关：**这套渠道要不要写进 WorkBuddy**。
+///
+/// 与平台级 `enabled`（`inject_plan` 里的那个）是两层：那是「这个平台写不写」，
+/// 这是「这套渠道整体写不写」。关总开关不动各平台的状态与勾选 —— 重新打开时
+/// 原样写回去，不需要重新配一遍。
+///
+/// 关掉不等于停网关：8901 照常跑，面板里的渠道、key、测速都还能用。
+pub fn set_inject_all(enabled: bool) -> Result<Value, String> {
+    let mut config = crate::paths::load_config();
+    if config.freehub_inject != enabled {
+        config.freehub_inject = enabled;
+        crate::paths::save_config(&config)?;
+    }
+    // 立即落一次，不等巡查：关掉时这条会当场把条目摘掉，打开时当场写回。
+    let message = inject_workbuddy_models()?;
+    Ok(json!({ "ok": true, "enabled": enabled, "message": message }))
 }
 
 fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
@@ -804,13 +973,29 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
     let mut models = kept;
 
     let cfg = gateway_config();
+    let failed_channels = auth_failed_channels();
     let mut written: Vec<(&str, usize)> = Vec::new();
     let mut disabled: Vec<String> = Vec::new();
-    for (provider, _) in PROVIDERS {
+    // 总开关：关掉时这套渠道一条都不写。上面的清理已经把本应用写入的条目全摘了，
+    // 这里只需要把结果落盘。平台级 enabled 与勾选原样保留，重新打开时直接恢复。
+    let global = crate::paths::load_config().freehub_inject;
+    if !global {
+        disabled.push("全部渠道（总开关已关闭）".to_string());
+    }
+    let providers: &[(&str, &str)] = inject_targets(global);
+    for (provider, _) in providers {
         let (enabled, list) = inject_plan(&cfg, provider);
         if !enabled {
             disabled.push(provider_meta(provider).0.to_string());
             continue;
+        }
+        // 上游拒过这份凭据（地区不开放 / cookie 过期）就先不写：凭据一换指纹对不上，
+        // 下次注入会自动回来，这里不需要用户去清任何标记。
+        if let Some(fp) = failed_channels.get(*provider) {
+            if *fp == cred_fp(&provider_credential(&cfg, provider)) {
+                disabled.push(format!("{}（上游拒绝凭据）", provider_meta(provider).0));
+                continue;
+            }
         }
         // 没登录就别写：WorkBuddy 里挂着一个必然 401 的模型，比没有更让人困惑
         if *provider == "antigravity" {
@@ -838,6 +1023,10 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
 
     let text = file.serialize(&models)?;
     let summary = || {
+        if written.is_empty() {
+            // 总开关关闭时这里是常态：没有渠道被写入，别输出一个空字符串。
+            return if global { "没有启用的渠道".to_string() } else { "0 个渠道（总开关已关闭）".to_string() };
+        }
         written
             .iter()
             .map(|(name, count)| format!("{name} {count} 个"))
@@ -853,11 +1042,12 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
     };
 
     if text == before {
-        return Ok((
-            format!("WorkBuddy 配置已是最新（{}）{}", summary(), tail("；")),
-            path,
-            models.len(),
-        ));
+        let note = if !global {
+            "自定义模型总开关已关闭，WorkBuddy 里没有它的条目".to_string()
+        } else {
+            format!("WorkBuddy 配置已是最新（{}）{}", summary(), tail("；"))
+        };
+        return Ok((note, path, models.len()));
     }
 
     if let Some(parent) = path.parent() {
@@ -1099,10 +1289,24 @@ async fn call(method: reqwest::Method, path: &str, body: Option<Value>, timeout:
 }
 
 /// 面板状态。网关不可达不是异常，是「没装/没起」这个正常状态。
+///
+/// `injectAll` 是本机配置里的总开关，不属于网关，所以在这里叠上去 ——
+/// 网关离线时面板也要能显示并操作它。
 pub async fn state() -> Value {
+    let inject_all = crate::paths::load_config().freehub_inject;
     match call(reqwest::Method::GET, "/state", None, 8).await {
-        Ok(value) => value,
-        Err(message) => json!({ "ok": false, "offline": true, "message": message }),
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("injectAll".into(), json!(inject_all));
+            }
+            value
+        }
+        Err(message) => json!({
+            "ok": false,
+            "offline": true,
+            "message": message,
+            "injectAll": inject_all,
+        }),
     }
 }
 
@@ -1413,4 +1617,143 @@ pub async fn selfcheck() -> Value {
         .filter(|item| item.get("status").and_then(Value::as_str) == Some("ok"))
         .count();
     json!({ "ok": true, "items": items, "passed": passed, "total": items.len(), "at": stamp_ms() })
+}
+
+#[cfg(test)]
+mod merge_io_tests {
+    use super::*;
+
+    /// 造一个隔离的 bundle + 家目录，避免测试碰真实 ~/.wb-checkin-gateway。
+    fn sandbox(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("wb-merge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = root.join("bundle");
+        let home = root.join("home");
+        std::fs::create_dir_all(&bundle).expect("建 bundle 目录");
+        std::fs::create_dir_all(&home).expect("建 home 目录");
+        (root, bundle, home)
+    }
+
+    const TEMPLATE: &str = r#"{
+        "providers": {
+            "newprov": {
+                "endpoint": "https://example.test/v1",
+                "apiKey": "",
+                "allowNoKey": true,
+                "limits": { "m1": { "maxIn": 1, "maxOut": 1 } }
+            }
+        },
+        "tiers": { "all": ["newprov::m1"] }
+    }"#;
+
+    const USER_CFG: &str = r#"{
+        "providers": { "old": { "apiKey": "secret-key", "limits": { "m0": {} } } },
+        "tiers": { "all": ["old::m0"] }
+    }"#;
+
+    #[test]
+    fn merge_adds_missing_keeps_credentials_and_backs_up() {
+        let (root, bundle, home) = sandbox("add");
+        let cfg = home.join("config.json");
+        std::fs::write(bundle.join("config.json"), TEMPLATE).expect("写模板");
+        std::fs::write(&cfg, USER_CFG).expect("写用户配置");
+
+        merge_builtin_config(&bundle, &home, &cfg).expect("首次合并应成功");
+
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).expect("读合并结果")).expect("解析");
+        assert!(merged["providers"].get("newprov").is_some(), "模板渠道应被补入");
+        assert_eq!(
+            merged["providers"]["old"]["apiKey"], "secret-key",
+            "用户凭据不得被改动"
+        );
+        assert_eq!(
+            merged["tiers"]["all"],
+            json!(["old::m0", "newprov::m1"]),
+            "已有队列项保持原序，新项追加末尾"
+        );
+        assert!(
+            home.join("config.json.bak-merge").exists(),
+            "合并前必须留备份"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_merge_does_not_rewrite_file() {
+        let (root, bundle, home) = sandbox("idem");
+        let cfg = home.join("config.json");
+        std::fs::write(bundle.join("config.json"), TEMPLATE).expect("写模板");
+        std::fs::write(&cfg, USER_CFG).expect("写用户配置");
+
+        merge_builtin_config(&bundle, &home, &cfg).expect("首次合并");
+        let first = std::fs::read_to_string(&cfg).expect("读第一次结果");
+
+        merge_builtin_config(&bundle, &home, &cfg).expect("第二次合并");
+        let second = std::fs::read_to_string(&cfg).expect("读第二次结果");
+
+        // 不重写 = 不重排键序、不刷新 mtime，网关不会被无谓触发热重载
+        assert_eq!(first, second, "已是最新时不得改写配置文件");
+        assert!(
+            !home.join("config.json.tmp").exists(),
+            "不得残留临时文件"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_template_is_an_error_not_a_crash() {
+        let (root, bundle, home) = sandbox("notpl");
+        let cfg = home.join("config.json");
+        std::fs::write(&cfg, USER_CFG).expect("写用户配置");
+
+        assert!(
+            merge_builtin_config(&bundle, &home, &cfg).is_err(),
+            "模板缺失应报错，交给调用方不写 marker 以便重试"
+        );
+        let untouched = std::fs::read_to_string(&cfg).expect("读用户配置");
+        assert_eq!(untouched, USER_CFG, "失败时不得改动用户配置");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unparsable_user_config_is_skipped_silently() {
+        let (root, bundle, home) = sandbox("badcfg");
+        let cfg = home.join("config.json");
+        std::fs::write(bundle.join("config.json"), TEMPLATE).expect("写模板");
+        std::fs::write(&cfg, "{ this is not json").expect("写坏配置");
+
+        // 解析不了就跳过，不要让 app 启动失败
+        merge_builtin_config(&bundle, &home, &cfg).expect("损坏配置应被跳过");
+        assert_eq!(
+            std::fs::read_to_string(&cfg).expect("读回"),
+            "{ this is not json",
+            "损坏的用户配置必须原样保留"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn platforms_are_off_until_explicitly_enabled() {
+        // 空配置 = 谁都没打开过：三个平台一律不写，免得升级后模型自己冒出来。
+        let empty = json!({});
+        for (provider, _) in PROVIDERS {
+            let (enabled, list) = inject_plan(&empty, provider);
+            assert!(!enabled, "没有显式打开时 {} 不得写入", provider);
+            assert_eq!(list, vec!["auto".to_string()]);
+        }
+    }
+
+    #[test]
+    fn master_switch_off_injects_nothing() {
+        // 总开关开着：三个平台都进候选
+        assert_eq!(inject_targets(true).len(), PROVIDERS.len());
+        // 关着：一个都不写。平台级 enabled 与勾选留在 config.json 里，
+        // 重新打开时 inject_plan 照旧把它们取出来。
+        assert!(inject_targets(false).is_empty(), "总开关关闭时不得写入任何平台");
+    }
 }

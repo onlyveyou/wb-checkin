@@ -36,7 +36,7 @@
 //! 不会把它挤下线），落盘 0600。开关默认关闭，只能由用户显式启动。
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
@@ -46,8 +46,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -176,13 +177,20 @@ fn hex16() -> String {
 /// 这些头每一个都是实测出来的：只带 `X-Product` / `X-IDE-*` 而缺 UA、`X-Conversation-*`、
 /// trace 系列时，上游返回 `11128 request illegal`，displayTips 明说「可能不是官方客户端发出的」。
 /// 其中 **User-Agent 也是判据之一**，别以为换掉无所谓。
-fn upstream_headers(token: &str) -> reqwest::header::HeaderMap {
+///
+/// `conversation` 是这个请求所属的会话 id：上游按它做 prompt cache 与风控计数，
+/// 每条请求都换新 id 等于每轮都开新对话 —— 长上下文会越用越慢。传 `None` 表示
+/// 单次探测请求（不需要会话连续性）。
+fn upstream_headers(token: &str, conversation: Option<&str>) -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
     let trace = hex32();
     let span = hex16();
     let parent = hex16();
     let ua = format!("WorkBuddy/{IDE_VERSION} WorkBuddy/{IDE_VERSION}");
+    let conversation = conversation
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let pairs: Vec<(&str, String)> = vec![
         ("Authorization", format!("Bearer {token}")),
@@ -194,9 +202,9 @@ fn upstream_headers(token: &str) -> reqwest::header::HeaderMap {
         ("X-IDE-Name", "WorkBuddy".into()),
         ("X-IDE-Version", IDE_VERSION.into()),
         ("X-Private-Data", "true".into()),
-        ("X-Conversation-ID", uuid::Uuid::new_v4().to_string()),
+        ("X-Conversation-ID", conversation.clone()),
         ("X-Conversation-Request-ID", uuid::Uuid::new_v4().to_string()),
-        ("acp-connection-id", uuid::Uuid::new_v4().to_string()),
+        ("acp-connection-id", conversation),
         ("X-Conversation-Message-ID", uuid::Uuid::new_v4().to_string()),
         ("X-Request-ID", uuid::Uuid::new_v4().to_string()),
         ("X-Agent-Intent", "craft".into()),
@@ -249,6 +257,71 @@ fn meta_headers(extra: Option<(&str, &str)>) -> reqwest::header::HeaderMap {
         }
     }
     headers
+}
+
+// ---------------------------------------------------------------------------
+// 会话身份
+// ---------------------------------------------------------------------------
+
+/// 这个请求属于哪个会话。
+///
+/// 优先透传客户端自己带的会话 id（它才是真正的会话边界）；没有就按对话内容
+/// 生成指纹。**不能每条请求都随机**：上游按会话做 prompt cache 与风控计数，
+/// 每轮都当新对话等于每轮全量重算 —— 上下文一长就明显变慢。
+fn conversation_id(headers: &reqwest::header::HeaderMap, payload: &Value) -> String {
+    for name in ["x-conversation-id", "x-conversationid", "x-session-id"] {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    conversation_fingerprint(payload)
+}
+
+/// 按「第一条 user 消息」算一个稳定的会话 id。
+///
+/// 同一轮对话里历史只会往后追加，首条 user 消息不变，所以后续请求拿到同一个 id，
+/// 上游的 prompt cache 才有命中机会（响应里的 `prompt_cache_hit_tokens` 就是它）。
+/// 用两个固定种子的 hash 拼成 UUID 形状，跨进程稳定，不依赖随机数。
+fn conversation_fingerprint(payload: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut seed = String::new();
+    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            match message.get("content") {
+                Some(Value::String(text)) => seed = text.clone(),
+                Some(Value::Array(parts)) => {
+                    seed = parts
+                        .iter()
+                        .filter_map(|part| part.get("text").and_then(Value::as_str))
+                        .collect::<String>();
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+
+    let mut first = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut first);
+    let mut second = std::collections::hash_map::DefaultHasher::new();
+    (seed.len(), &seed).hash(&mut second);
+    let hex = format!("{:016x}{:016x}", first.finish(), second.finish());
+
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -427,83 +500,236 @@ fn credits_label(item: &Value) -> (String, bool) {
     }
 }
 
-/// 扫缓存目录建目录。不联网、不解密，纯读客户端已经落盘的明文配置。
-fn catalog() -> Catalog {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(catalog_dir())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .map(|name| name.starts_with("acc-product-config") && name.ends_with(".json"))
-                        .unwrap_or(false)
-                })
-                .filter_map(|path| {
-                    let modified = fs::metadata(&path).ok()?.modified().ok()?;
-                    Some((modified, path))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // 新的先读：同一模型出现在多份配置里时，新的那份说了算。
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+/// 缓存目录里有两类文件，用途完全不同，混在一起就会得到一份「看着不是最新」的列表：
+///
+/// - **产品级** `acc-product-config-v3.json`：官方全量目录 + 计费倍率。它包含大量
+///   当前账号根本用不了的模型（实测 `gpt-5.6-luna` 直接 400「账号类型不支持」）；
+/// - **账号级** `acc-product-config-v3-<租户>-<uuid>.json`：服务端按套餐下发的**生效清单**。
+///   新上架的模型只出现在这里（当前这份里就有 gpt-6 / gemini-3.8 / grok-4.7）。
+///
+/// 以前两者按 mtime 合并（新的先读、旧文件补缺），结果 25 + 17 = 42 条：既混进
+/// gemini-2.5 / gpt-5.1 / kimi-k2.5 这些已下架的旧条目，又让同 id 的字段互相覆盖。
+/// 现在以账号级为骨架，产品级只用来补账号级缺的字段（最典型的是倍率）。
+fn scan_catalog_files(
+    dir: &Path,
+) -> (
+    Vec<(std::time::SystemTime, PathBuf)>,
+    Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    let mut product = Vec::new();
+    let mut account = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (product, account);
+    };
 
-    let mut models: Vec<ModelEntry> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (_, path) in &files {
-        let Ok(text) = fs::read_to_string(path) else {
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|part| part.to_str()) else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        if !(name.starts_with("acc-product-config") && name.ends_with(".json")) {
+            continue;
+        }
+        let Some(modified) = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+        else {
             continue;
         };
-        let Some(list) = value.get("models").and_then(Value::as_array) else {
+        // 不以文件名硬编码版本号（v3 之后可能有 v4）。去掉公共前缀后看还有没有
+        // 连字符段：`v3` 是产品级，`v3-<租户>-<uuid>` 是账号级。
+        let stem = name.trim_end_matches(".json");
+        let tail = stem.strip_prefix("acc-product-config").unwrap_or(stem);
+        if tail.trim_start_matches('-').contains('-') {
+            account.push((modified, path));
+        } else {
+            product.push((modified, path));
+        }
+    }
+
+    product.sort_by(|left, right| right.0.cmp(&left.0));
+    account.sort_by(|left, right| right.0.cmp(&left.0));
+    (product, account)
+}
+
+/// 从一份配置里取出模型数组。账号级缓存与 `storage/.../wb-product-config.json`
+/// 快照的嵌套层数不同，这里一并兼容。
+fn read_models(path: &Path) -> Option<Vec<Value>> {
+    let text = fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    if let Some(list) = value.get("models").and_then(Value::as_array) {
+        return Some(list.clone());
+    }
+    value
+        .pointer("/product-config-snapshot/data/models")
+        .and_then(Value::as_array)
+        .cloned()
+}
+
+/// 把一个模型条目转成界面用的结构。`fallback` 是产品级目录里同 id 的那条，
+/// 只用来补当前条目缺的字段（倍率、上下文长度、能力位）。
+fn entry_of(item: &Value, fallback: Option<&Value>) -> Option<ModelEntry> {
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+
+    let number = |key: &str| {
+        item.get(key).and_then(Value::as_i64).or_else(|| {
+            fallback
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_i64)
+        })
+    };
+    // 没有上下文长度的是图片/视频模型，走不了对话接口，不列出来。
+    let input = number("maxInputTokens")?;
+
+    let word = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .or_else(|| {
+                fallback
+                    .and_then(|value| value.get(key))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+    };
+    let flag = |key: &str, default: bool| {
+        item.get(key)
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                fallback
+                    .and_then(|value| value.get(key))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(default)
+    };
+
+    // 账号级的 credits 经常是空串（服务端没下发），产品级有数，补上。
+    let (mut credits, mut free) = credits_label(item);
+    if credits == "—" {
+        if let Some(value) = fallback {
+            let (other, other_free) = credits_label(value);
+            if other != "—" {
+                credits = other;
+                free = other_free;
+            }
+        }
+    }
+
+    Some(ModelEntry {
+        id: id.clone(),
+        name: word("name").unwrap_or(id),
+        credits,
+        free,
+        input,
+        output: number("maxOutputTokens").unwrap_or(0),
+        images: flag("supportsImages", false),
+        tools: flag("supportsToolCall", true),
+        reasoning: flag("supportsReasoning", false),
+    })
+}
+
+/// 客户端会把「当前生效的产品配置」快照写到 storage 下（每个工作区一份）。
+/// cache 目录被清掉时它还在，作为账号清单的兜底来源。
+fn read_account_snapshot() -> Option<(std::time::SystemTime, Vec<Value>)> {
+    let root = paths::home_dir().join(".workbuddy-ai/storage");
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+
+    // 只钻固定两层：storage/user-<id>/scoped/<hash>/wb-product-config.json
+    let users = fs::read_dir(root).ok()?;
+    for user in users.flatten() {
+        let Ok(dirs) = fs::read_dir(user.path().join("scoped")) else {
             continue;
         };
-        for item in list {
-            let Some(id) = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
+        for dir in dirs.flatten() {
+            let path = dir.path().join("wb-product-config.json");
+            let Some(modified) = fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
             else {
                 continue;
             };
-            // 没有上下文长度的是图片/视频模型，走不了对话接口，不列出来。
-            let Some(input) = item.get("maxInputTokens").and_then(Value::as_i64) else {
-                continue;
-            };
-            if !seen.insert(id.to_string()) {
-                continue;
+            if newest
+                .as_ref()
+                .map(|(at, _)| modified > *at)
+                .unwrap_or(true)
+            {
+                newest = Some((modified, path));
             }
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(id)
-                .to_string();
-            let (credits, free) = credits_label(item);
-            models.push(ModelEntry {
-                id: id.to_string(),
-                name,
-                credits,
-                free,
-                input,
-                output: item.get("maxOutputTokens").and_then(Value::as_i64).unwrap_or(0),
-                images: item
-                    .get("supportsImages")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                tools: item
-                    .get("supportsToolCall")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                reasoning: item
-                    .get("supportsReasoning")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            });
+        }
+    }
+
+    let (at, path) = newest?;
+    let list = read_models(&path)?;
+    (!list.is_empty()).then_some((at, list))
+}
+
+/// 扫缓存目录建目录。不联网、不解密，纯读客户端已经落盘的明文配置。
+fn catalog() -> Catalog {
+    catalog_from(&catalog_dir(), read_account_snapshot())
+}
+
+/// `catalog()` 的实现体。目录与兜底快照都作为参数传进来，测试才能造一份合成缓存、
+/// 又不会被这台机器上真实的账号快照污染。
+fn catalog_from(
+    dir: &Path,
+    snapshot: Option<(std::time::SystemTime, Vec<Value>)>,
+) -> Catalog {
+    let (product_files, account_files) = scan_catalog_files(dir);
+
+    // 产品级：同 id 以最新那份为准，只当字段补齐的字典用。
+    let mut product: HashMap<String, Value> = HashMap::new();
+    for (_, path) in product_files.iter().rev() {
+        for item in read_models(path).unwrap_or_default() {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                product.insert(id.to_string(), item);
+            }
+        }
+    }
+
+    // 账号级：只取最新的一份（多账号时不能把两个账号的清单混起来）。
+    let mut account: Option<(std::time::SystemTime, Vec<Value>)> = None;
+    for (at, path) in &account_files {
+        if let Some(list) = read_models(path) {
+            if !list.is_empty() {
+                account = Some((*at, list));
+                break;
+            }
+        }
+    }
+    // cache 被清掉时还有客户端自己保存的「当前生效配置」快照可退。
+    if account.is_none() {
+        account = snapshot;
+    }
+
+    let (items, from_account, updated_at) = match account {
+        Some((at, list)) => (list, true, Some(at)),
+        None => (
+            product.values().cloned().collect::<Vec<Value>>(),
+            false,
+            product_files.first().map(|(at, _)| *at),
+        ),
+    };
+
+    let mut models: Vec<ModelEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in &items {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        if let Some(entry) = entry_of(item, product.get(id)) {
+            models.push(entry);
         }
     }
 
@@ -524,11 +750,34 @@ fn catalog() -> Catalog {
             .collect();
         "内置清单（没找到国际版客户端的模型缓存，打开一次国际版即可刷新）".to_string()
     } else {
-        format!(
-            "来自国际版客户端缓存 · {} 个模型（读自 {} 份产品配置）",
-            models.len(),
-            files.len()
-        )
+        let when = updated_at
+            .map(|at| {
+                let stamp: chrono::DateTime<chrono::Local> = at.into();
+                stamp.format("%m-%d %H:%M").to_string()
+            })
+            .unwrap_or_else(|| "未知".to_string());
+        // 客户端只有在启动时才会刷新这份缓存。超过三天就提醒一句，
+        // 免得用户以为「官方没有新模型」，其实只是缓存没更新。
+        let stale = updated_at
+            .and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
+            .map(|age| age.as_secs() > 3 * 24 * 3600)
+            .unwrap_or(false);
+        let hint = if stale {
+            "，打开一次国际版客户端可更新"
+        } else {
+            ""
+        };
+        if from_account {
+            format!(
+                "来自国际版客户端的账号清单 · {} 个模型（缓存更新于 {when}{hint}）",
+                models.len()
+            )
+        } else {
+            format!(
+                "来自国际版客户端的产品目录 · {} 个模型（缓存更新于 {when}{hint}，未找到账号清单）",
+                models.len()
+            )
+        }
     };
 
     // 免费的排前面：用户要的就是它们，翻半天找一个免费模型不合理。
@@ -688,7 +937,7 @@ async fn probe_one(model: &str) -> Value {
     for attempt in 0..2 {
         let sent = client()
             .post(format!("{API}/v2/chat/completions"))
-            .headers(upstream_headers(&access))
+            .headers(upstream_headers(&access, None))
             .json(&body)
             .send()
             .await;
@@ -1169,6 +1418,18 @@ pub fn stop_blocking() {
     }
 }
 
+/// 进程退出时用：先停服务，再把 `models.json` 里指向它的条目摘掉。
+///
+/// 摆渡是**进程内**服务，进程一没，8799 就不存在了。以前退出只 abort 不清理，
+/// WorkBuddy 的下拉里还挂着「国际 · xxx」，选中就是一次连不上 ——
+/// 这正是「没启动但模型还在」的来源。`enabled` marker 保留不动，
+/// 下次启动会照常自动拉起并补回条目。
+pub fn shutdown() {
+    stop_blocking();
+    // `unimport_owned` 自己会记「摘掉了哪几个」，这里不再重复打一行。
+    let _ = unimport_owned();
+}
+
 pub async fn status() -> Value {
     let token = read_token();
     let is_running = running();
@@ -1207,7 +1468,11 @@ pub fn autostart_on_launch() {
     }
     tauri::async_runtime::spawn(async {
         if let Err(error) = start().await {
-            log_line(&format!("[autostart] {error}"));
+            // 拉起失败（token 失效、端口被占）时服务并不存在，模型就不能继续挂在
+            // WorkBuddy 里。删掉 marker 免得每次开机都白试一遍，用户想用时自己开。
+            log_line(&format!("[autostart] {error}（已停用自动启动并清理残留模型）"));
+            let _ = fs::remove_file(enabled_marker());
+            let _ = unimport_owned();
         }
     });
 }
@@ -1474,6 +1739,9 @@ async fn route(request: Request<Incoming>) -> Result<Response<Body>, std::conver
 }
 
 async fn chat(request: Request<Incoming>) -> Response<Body> {
+    let started = std::time::Instant::now();
+    // 会话 id 可能在请求头里，读 body 之前先留下来
+    let inbound = request.headers().clone();
     let body_bytes = match request.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(error) => return error_response(StatusCode::BAD_REQUEST, format!("读取请求体失败：{error}")),
@@ -1496,6 +1764,14 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
     if model.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "请求里没有 model");
     }
+    // 同一个会话要复用同一个 id，否则上游每轮都按新对话处理（prompt cache 全落空）。
+    let conversation = conversation_id(&inbound, &payload);
+    // 只统计、不改请求体：客户端发什么就转发什么，摘字段反而可能让它等不到想要的帧。
+    let tools_count = payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|list| list.len())
+        .unwrap_or(0);
 
     let Some(token) = read_token() else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "还没有登录国际版账号");
@@ -1507,7 +1783,7 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
     for attempt in 0..3 {
         let result = client()
             .post(format!("{API}/v2/chat/completions"))
-            .headers(upstream_headers(&access))
+            .headers(upstream_headers(&access, Some(&conversation)))
             .json(&payload)
             .send()
             .await;
@@ -1571,19 +1847,75 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
                 let finish = completion["choices"][0]["finish_reason"]
                     .as_str()
                     .unwrap_or("stop");
-                log_line(&format!("完成 model={model} finish={finish} 非流式"));
+                log_line(&format!(
+                    "完成 model={model} finish={finish} 非流式 tools={tools_count} 耗时={}ms",
+                    started.elapsed().as_millis()
+                ));
                 json_response(StatusCode::OK, completion)
             }
-            Err(error) => error_response(StatusCode::BAD_GATEWAY, error),
+            Err(error) => {
+                log_line(&format!("非流式失败 model={model}：{error}"));
+                error_response(StatusCode::BAD_GATEWAY, error)
+            }
         };
     }
 
-    log_line(&format!("开始流式 model={model}"));
-    let stream = response
+    log_line(&format!(
+        "开始流式 model={model} tools={tools_count} 请求体={}KB",
+        body_bytes.len() / 1024
+    ));
+
+    // 上游偶发在最后一个数据帧后直接关连接、不发 `data: [DONE]`。客户端会一直等
+    // 结束标记 —— 表现就是「请求很久」或「忽然报错」。这里自己盯着流，结束前
+    // 没见到 [DONE] 就补一个，并顺手打一行统计（字节数 / 耗时 / 是否补过）。
+    let done_seen = Arc::new(AtomicBool::new(false));
+    let done_in_body = done_seen.clone();
+    let tail_done = done_seen.clone();
+    let stats_done = done_seen.clone();
+    let bytes_out = Arc::new(AtomicU64::new(0));
+    let bytes_in_body = bytes_out.clone();
+    let stats_bytes = bytes_out.clone();
+    let head_seen = Arc::new(AtomicBool::new(false));
+    let head_probe = head_seen.clone();
+    let head_model = model.clone();
+    let stats_model = model.clone();
+
+    let head = response
         .bytes_stream()
-        .map_err(|error| std::io::Error::other(error))
-        .map_ok(Frame::data);
-    let body = BodyExt::boxed(StreamBody::new(stream));
+        .map_err(std::io::Error::other)
+        .map_ok(move |chunk| {
+            if chunk.windows(6).any(|window| window == b"[DONE]") {
+                done_in_body.store(true, Ordering::Relaxed);
+            }
+            if !head_probe.swap(true, Ordering::Relaxed) {
+                log_line(&format!("首帧已到达 model={head_model}"));
+            }
+            bytes_in_body.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            Frame::data(chunk)
+        });
+
+    let tail = futures_util::stream::once(async move {
+        if tail_done.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(
+            b"\n\ndata: [DONE]\n\n",
+        ))))
+    })
+    .filter_map(|item| async move { item });
+
+    let stats = futures_util::stream::once(async move {
+        log_line(&format!(
+            "流式结束 model={stats_model} 字节={} done={} 耗时={}ms",
+            stats_bytes.load(Ordering::Relaxed),
+            stats_done.load(Ordering::Relaxed),
+            started.elapsed().as_millis()
+        ));
+        None::<Result<Frame<Bytes>, std::io::Error>>
+    })
+    .filter_map(|item| async move { item });
+
+    let body = BodyExt::boxed(StreamBody::new(head.chain(tail).chain(stats)));
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2093,6 +2425,85 @@ mod tests {
         assert!(!catalog.models.is_empty(), "目录必须有兜底清单");
         // 没有上下文长度的图片/视频模型不该被列成对话模型。
         assert!(catalog.models.iter().all(|model| model.input > 0));
+    }
+
+    /// 账号级清单是骨架、产品级只补字段。以前两者混起来会让已下架的旧模型
+    /// 和不可用的模型一起出现在面板里。
+    #[test]
+    fn account_catalog_wins_and_product_backfills_credits() {
+        let dir = std::env::temp_dir().join(format!("wbai-cat-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 产品级：全量目录，含一个账号清单里没有的 model-product-only
+        fs::write(
+            dir.join("acc-product-config-v3.json"),
+            json!({ "models": [
+                { "id": "m-old", "name": "Default", "credits": "x0.30 credits", "maxInputTokens": 128000 },
+                { "id": "m-shared", "credits": "x1.00 credits", "maxInputTokens": 200000 },
+                { "id": "model-product-only", "name": "Retired", "maxInputTokens": 96000 }
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        // 账号级：生效清单，名称以它为准，credits 留空由产品级补；
+        // m-new 与 model-product-only 之外的都是账号真正能用的。
+        fs::write(
+            dir.join("acc-product-config-v3-1234-e3ec2f34-5bcb-46d5-bb14-902a2b032af5.json"),
+            json!({ "models": [
+                { "id": "m-old", "name": "Auto", "credits": "", "maxInputTokens": 176000 },
+                { "id": "m-shared", "name": "Shared", "maxInputTokens": 200000 },
+                { "id": "m-new", "name": "Fresh", "credits": "x0.00", "maxInputTokens": 400000 }
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let catalog = catalog_from(&dir, None);
+        let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+
+        assert_eq!(catalog.models.len(), 3, "集合只由账号清单决定，实际 {ids:?}");
+        assert!(!ids.contains(&"model-product-only"), "产品级独有的旧模型不该出现");
+
+        // 免费优先排序
+        assert_eq!(catalog.models[0].id, "m-new");
+        assert!(catalog.models[0].free);
+
+        let old = catalog.models.iter().find(|m| m.id == "m-old").unwrap();
+        assert_eq!(old.name, "Auto", "名称以账号清单为准");
+        assert_eq!(old.credits, "0.30×", "账号清单 credits 为空时用产品级补");
+        assert_eq!(old.input, 176000, "上下文长度以账号清单为准");
+
+        let shared = catalog.models.iter().find(|m| m.id == "m-shared").unwrap();
+        assert_eq!(shared.credits, "1.00×", "账号清单没写倍率时同样要补");
+
+        assert!(catalog.source.contains("账号清单"), "来源文案要说明是账号清单");
+        assert!(catalog.source.contains("3 个模型"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 只有产品级配置时退回全量目录，并在文案里说清「未找到账号清单」。
+    #[test]
+    fn falls_back_to_product_catalog_without_account_file() {
+        let dir = std::env::temp_dir().join(format!("wbai-cat-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("acc-product-config-v3.json"),
+            json!({ "models": [
+                { "id": "only", "name": "Only", "credits": "x0.10 credits", "maxInputTokens": 64000 }
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let catalog = catalog_from(&dir, None);
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].id, "only");
+        assert!(catalog.source.contains("产品目录"));
+        assert!(catalog.source.contains("未找到账号清单"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 导入规则的回归：只动自己的条目、用户手写的一条不少、重复导入不累加。

@@ -24,6 +24,8 @@ export interface LocalAiServiceConfig {
   port: number;
   name: string;
   desc: string;
+  /** 探活方式：gateway 只验端口 / llama 走 llama.cpp 接口 / comfyui 走 ComfyUI 接口。 */
+  kind?: LocalAiKind;
   tcp_only: boolean;
 }
 
@@ -304,6 +306,26 @@ export interface UsageSummary {
  */
 export type LocalAiState = "ready" | "cold" | "down";
 
+/** 探测方式。决定读哪套接口，也决定界面上打什么标签。 */
+export type LocalAiKind = "gateway" | "llama" | "comfyui";
+
+/** ComfyUI 的补充信息（来自 `/system_stats` 与 `/queue`）。llama 服务为 null。 */
+export interface LocalAiServiceMeta {
+  /** ComfyUI 版本，如 0.3.45。 */
+  version?: string;
+  /** 第一个计算设备的名字，如 `mps` / `cuda:0 NVIDIA GeForce RTX 4090`。 */
+  device?: string;
+  /** 显存总量 / 剩余，单位字节。读不到时缺省。 */
+  vramTotal?: number;
+  vramFree?: number;
+  /** 正在执行的任务数。 */
+  queueRunning?: number;
+  /** 排队中的任务数。 */
+  queuePending?: number;
+  /** 正在执行的 prompt id 前 8 位。 */
+  current?: string;
+}
+
 /** 正在处理的一个推理任务（来自 llama.cpp 的 /slots）。 */
 export interface LocalAiTask {
   task: number | null;
@@ -321,11 +343,15 @@ export interface LocalAiServiceStatus {
   port: number;
   name: string;
   desc: string;
+  /** 探测方式。旧后端返回里可能缺省，按 `llama` 处理。 */
+  kind?: LocalAiKind;
   /** 真时只做了 TCP 探测，`model` 与 `tasks` 必定为空。 */
   tcpOnly: boolean;
   state: LocalAiState;
   model: string | null;
   tasks: LocalAiTask[];
+  /** ComfyUI 的版本 / 设备 / 队列。llama 服务为 null。 */
+  meta?: LocalAiServiceMeta | null;
   /**
    * 这条从哪来：
    * - `config` 配置里声明的（含按需网关这类扫不到的）
@@ -379,9 +405,16 @@ export interface LocalAiStatus {
 /** 本机部署情况探测结果。只读，不改配置。 */
 export interface LocalAiDetect {
   deployed: boolean;
-  ports: { key: string; port: number; name: string; tcpOnly: boolean; listening: boolean }[];
-  /** 从 llama-server 进程扫出来的后端。`inConfig` 为假说明配置里没写。 */
-  discovered: { port: number; name: string; desc: string; inConfig: boolean }[];
+  ports: {
+    key: string;
+    port: number;
+    name: string;
+    kind?: LocalAiKind;
+    tcpOnly: boolean;
+    listening: boolean;
+  }[];
+  /** 从 llama-server / ComfyUI 进程扫出来的后端。`inConfig` 为假说明配置里没写。 */
+  discovered: { port: number; name: string; desc: string; kind?: LocalAiKind; inConfig: boolean }[];
   logDir: string;
   logDirExists: boolean;
   logFiles: number;
@@ -592,6 +625,8 @@ export interface FreeHubState {
   ok: boolean;
   offline?: boolean;
   message?: string;
+  /** 总开关：这套渠道要不要写进 WorkBuddy。属于本机配置，网关离线时也有值。 */
+  injectAll?: boolean;
   tier?: string;
   tiers?: string[];
   queueSize?: number;
