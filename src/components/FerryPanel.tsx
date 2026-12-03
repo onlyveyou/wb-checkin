@@ -375,7 +375,7 @@ export default function FerryPanel({
       <div className="panel logs">
         {logs.length === 0 ? (
           <div className="empty">
-            <div className="hint">{running ? "还没有日志" : "启动后这里会显示摆渡与运行时的日志"}</div>
+            <div className="hint">{running ? "还没有日志" : "启动后这里会显示 openCode 与运行时的日志"}</div>
           </div>
         ) : (
           logs.map((line, index) => (

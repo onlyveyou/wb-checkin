@@ -9,8 +9,8 @@ import * as api from "../api";
  * 不 import App 的 Tab 类型（会绕成循环依赖）。
  */
 export const CHANNEL_META: Record<string, { label: string; tab: string }> = {
-  wbai: { label: "国际版摆渡", tab: "wbai" },
-  custom: { label: "自定义模型", tab: "freehub" },
+  wbai: { label: "workbuddyAI", tab: "wbai" },
+  custom: { label: "Any", tab: "freehub" },
   doubao: { label: "豆包", tab: "doubao" },
   orcaterm: { label: "OrcaTerm", tab: "orcaterm" },
   antigravity: { label: "Antigravity", tab: "antigravity" },

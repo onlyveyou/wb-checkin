@@ -588,7 +588,7 @@ export default function FreeHubPanel({
           <button
             className="switch"
             data-on={injectAll}
-            aria-label={injectAll ? "关闭自定义模型注入" : "开启自定义模型注入"}
+            aria-label={injectAll ? "关闭 Any 注入" : "开启 Any 注入"}
             disabled={busy !== null}
             onClick={() => void toggleInjectAll()}
           />
@@ -603,7 +603,7 @@ export default function FreeHubPanel({
               <div className="row-hint">
                 十几家「有免费额度但要验证」的平台（魔搭、美团 LongCat、商汤、Groq……）
                 收在一个 OpenAI 兼容端点后面，key 就在本机网关的 config.json 里。
-                网关没起来时，这一步先跳过，不影响签到与摆渡。
+                网关没起来时，这一步先跳过，不影响签到与 openCode。
               </div>
             </div>
           </div>

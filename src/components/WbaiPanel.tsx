@@ -290,9 +290,9 @@ export default function WbaiPanel({
 
       {running && ferryOn && (
         <div className="ferry-note">
-          「模型摆渡」也在运行。实测占用：它那套 Node 与 opencode 加起来约 860 MB，
+          「openCode」也在运行。实测占用：它那套 Node 与 opencode 加起来约 860 MB，
           本模块全在应用进程内、不新增进程（应用整体约 100 MB）。两个转发口各占一个端口
-          （41980 / 8799），互不抢占；内存真紧张时先停摆渡，不必停这个。
+          （41980 / 8799），互不抢占；内存真紧张时先停 openCode，不必停这个。
         </div>
       )}
 
@@ -514,9 +514,9 @@ export default function WbaiPanel({
         </div>
         <div className="row">
           <div>
-            <div className="row-label">它和「模型摆渡」的关系</div>
+            <div className="row-label">它和「openCode」的关系</div>
             <div className="row-hint">
-              模型摆渡借的是 opencode 的免费模型，要跑 Node 子进程（实测 Node 179 MB + opencode 678 MB）；
+              openCode 借的是 opencode 的免费模型，要跑 Node 子进程（实测 Node 179 MB + opencode 678 MB）；
               这里全部在本进程内完成，不起子进程，实测不给应用增加可观测的内存。两者端口不同
               （41980 / 8799），可以同时开。
             </div>

@@ -848,19 +848,19 @@ export default function App() {
             className={`tab${tab === "ferry" ? " on" : ""}`}
             onClick={() => setTab("ferry")}
           >
-            模型摆渡
+            openCode
           </button>
           <button
             className={`tab${tab === "wbai" ? " on" : ""}`}
             onClick={() => setTab("wbai")}
           >
-            国际版摆渡
+            workbuddyAI
           </button>
           <button
             className={`tab${tab === "freehub" ? " on" : ""}`}
             onClick={() => setTab("freehub")}
           >
-            自定义模型
+            Any
           </button>
           <button
             className={`tab${tab === "orcaterm" ? " on" : ""}`}
