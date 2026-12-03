@@ -397,6 +397,9 @@ const routes: Record<string, Handler> = {
     auto_enabled: true,
     backup_hour: 12,
     backup_minute: 0,
+    // 与后端默认值一致（硬盘 + 网速）：缺了这一项，界面里四个勾选框全是空的，
+    // 看起来像「什么都没显示」，与「常驻菜单栏」的描述对不上。
+    menubar_items: ["net", "disk"],
     local_ai: localAiConfig,
   }),
   set_config: (_c, args) => ({
