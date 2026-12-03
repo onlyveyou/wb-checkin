@@ -1361,6 +1361,16 @@ fn wbai_logout() -> Value {
 }
 
 #[tauri::command]
+fn wbai_switch_account(account_id: String) -> Result<Value, String> {
+    wbai::switch_account(&account_id)
+}
+
+#[tauri::command]
+fn wbai_remove_account(account_id: String) -> Value {
+    wbai::remove_account(&account_id)
+}
+
+#[tauri::command]
 fn wbai_models() -> Value {
     wbai::models_view()
 }
@@ -1920,6 +1930,8 @@ pub fn run() {
             ferry_logs,
             wbai_status,
             wbai_account,
+            wbai_switch_account,
+            wbai_remove_account,
             wbai_start,
             wbai_stop,
             wbai_login_start,

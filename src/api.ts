@@ -306,6 +306,14 @@ export const wbaiLoginCancel = (loginId: string) =>
 
 export const wbaiLogout = () => invoke<WbaiAccount>("wbai_logout");
 
+/** 切换当前账号。只影响之后的请求，不打断正在进行的流式回答。 */
+export const wbaiSwitchAccount = (accountId: string) =>
+  invoke<WbaiAccount>("wbai_switch_account", { accountId });
+
+/** 从本机移除一个账号（移除当前账号时会自动切到下一个）。 */
+export const wbaiRemoveAccount = (accountId: string) =>
+  invoke<WbaiAccount>("wbai_remove_account", { accountId });
+
 /** 模型目录 + 当前勾选 + 上次探测结论。目录在后端有 30 秒缓存，随取随用。 */
 export const wbaiModels = () => invoke<WbaiModels>("wbai_models");
 

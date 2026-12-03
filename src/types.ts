@@ -563,12 +563,28 @@ export interface WbaiProbeResult {
 }
 
 /** 国际版账号态（不联网，纯读本地 token）。 */
+/** 本机已登录的一个国际版账号。 */
+export interface WbaiAccountEntry {
+  id: string;
+  account?: string | null;
+  /** 是不是当前正在用的那个 */
+  current: boolean;
+  expiresAt?: number | null;
+  remainingDays?: number | null;
+  expired: boolean;
+  hasRefresh: boolean;
+  savedAt?: number | null;
+}
+
 export interface WbaiAccount {
   loggedIn: boolean;
   account?: string | null;
   expiresAt?: number | null;
   remainingDays?: number | null;
   hasRefresh?: boolean;
+  currentId?: string | null;
+  /** 本机登录过的全部账号，切换只影响之后的请求 */
+  accounts?: WbaiAccountEntry[];
 }
 
 export interface WbaiLoginPoll {

@@ -3175,3 +3175,21 @@ body {
     transform: translateY(0);
   }
 }
+
+/* ── 国际版摆渡：多账号列表 ─────────────────────────────────────────────── */
+
+/* 账号名后面的「使用中 / 已过期」：比通用 pill 小一号，免得把行高顶起来 */
+.acct-badge {
+  margin-left: 8px;
+  height: 18px;
+  padding: 0 7px;
+  font-size: 11px;
+  vertical-align: middle;
+}
+
+.acct-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}

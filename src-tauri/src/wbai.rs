@@ -334,10 +334,110 @@ struct Token {
     account: Option<String>,
 }
 
-fn read_token() -> Option<Token> {
-    let text = fs::read_to_string(token_file()).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let access = value
+/// 多账号存储。一个账号一条，`current` 指向正在用的那条。
+///
+/// 老版本只有一份 `token.json`。第一次读不到 `accounts.json` 时把它搬进来
+/// （只搬一次，原文件改名留档），用户升级后不需要重新登录。
+fn accounts_file() -> PathBuf {
+    data_dir().join("accounts.json")
+}
+
+/// 一条账号在列表里的稳定 id。
+///
+/// 优先 JWT 的 `sub`，其次邮箱：同一个账号再登一次必须覆盖原来那条，
+/// 否则换一次令牌就多出一行，列表越用越长。
+fn account_id_of(jwt: &str, account: Option<&str>) -> String {
+    let claims = claims_of(jwt);
+    claims
+        .get("sub")
+        .or_else(|| claims.get("email"))
+        .or_else(|| claims.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| account.map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+struct Store {
+    current: Option<String>,
+    accounts: Vec<Value>,
+}
+
+fn read_store() -> Store {
+    if let Ok(text) = fs::read_to_string(accounts_file()) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            let accounts = value
+                .get("accounts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !accounts.is_empty() {
+                return Store {
+                    current: value
+                        .get("current")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    accounts,
+                };
+            }
+        }
+    }
+    migrate_legacy()
+}
+
+/// 把老的单账号文件并进多账号列表。
+fn migrate_legacy() -> Store {
+    let empty = Store {
+        current: None,
+        accounts: Vec::new(),
+    };
+    let Ok(text) = fs::read_to_string(token_file()) else {
+        return empty;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return empty;
+    };
+    let Some(access) = value
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return empty;
+    };
+    let account = value
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let id = account_id_of(access, account.as_deref());
+    let store = Store {
+        current: Some(id.clone()),
+        accounts: vec![json!({
+            "id": id,
+            "account": account,
+            "accessToken": access,
+            "refreshToken": value.get("refreshToken").cloned().unwrap_or(Value::Null),
+            "savedAt": value.get("savedAt").cloned().unwrap_or(json!(paths::now_ms())),
+        })],
+    };
+    // 写成功再改名：写失败就下次再迁，不能先把唯一的登录态弄丢。
+    if write_store(&store).is_ok() {
+        let _ = fs::rename(token_file(), data_dir().join("token.json.migrated"));
+    }
+    store
+}
+
+fn write_store(store: &Store) -> Result<(), String> {
+    ensure_dir()?;
+    let value = json!({ "current": store.current, "accounts": store.accounts });
+    let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    // write_private 会处理 0600 与跨平台差异。
+    paths::write_private(&accounts_file(), &text)
+        .map_err(|error| format!("保存登录态失败：{error}"))
+}
+
+fn entry_token(entry: &Value) -> Option<Token> {
+    let access = entry
         .get("accessToken")
         .and_then(Value::as_str)?
         .trim()
@@ -347,28 +447,86 @@ fn read_token() -> Option<Token> {
     }
     Some(Token {
         access,
-        refresh: value
+        refresh: entry
             .get("refreshToken")
             .and_then(Value::as_str)
             .map(str::to_string),
-        account: value
+        account: entry
             .get("account")
             .and_then(Value::as_str)
             .map(str::to_string),
     })
 }
 
+fn current_entry(store: &Store) -> Option<&Value> {
+    // current 可能指向一条已被删掉的记录（手改文件、旧版本残留）：退回第一条，
+    // 总比「明明登录着却判成未登录」好。
+    store
+        .accounts
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == store.current.as_deref())
+        .or_else(|| store.accounts.first())
+}
+
+fn read_token() -> Option<Token> {
+    token_of(&read_store())
+}
+
+fn token_of(store: &Store) -> Option<Token> {
+    entry_token(current_entry(store)?)
+}
+
+/// 登录成功：写入/更新这个账号，并立刻切到它 —— 用户点「添加账号」就是为了用它。
 fn save_token(access: &str, refresh: Option<&str>, account: Option<&str>) -> Result<(), String> {
-    ensure_dir()?;
-    let value = json!({
+    let mut store = read_store();
+    upsert_token(&mut store, access, refresh, account);
+    write_store(&store)
+}
+
+/// `save_token` 的纯逻辑：同 id 覆盖、新 id 追加，然后把 current 指向它。
+fn upsert_token(
+    store: &mut Store,
+    access: &str,
+    refresh: Option<&str>,
+    account: Option<&str>,
+) -> String {
+    let id = account_id_of(access, account);
+    let entry = json!({
+        "id": id,
+        "account": account,
         "accessToken": access,
         "refreshToken": refresh,
-        "account": account,
         "savedAt": paths::now_ms(),
     });
-    let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-    // write_private 会处理 0600 与跨平台差异。
-    paths::write_private(&token_file(), &text).map_err(|error| format!("保存登录态失败：{error}"))
+    match store
+        .accounts
+        .iter_mut()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    {
+        Some(slot) => *slot = entry,
+        None => store.accounts.push(entry),
+    }
+    store.current = Some(id.clone());
+    id
+}
+
+/// 续期：只改当前账号的令牌，不碰 `current`、也不重排列表。
+fn update_current_token(access: &str, refresh: Option<&str>) -> Result<(), String> {
+    let mut store = read_store();
+    let current = store.current.clone();
+    let Some(slot) = store
+        .accounts
+        .iter_mut()
+        .find(|item| item.get("id").and_then(Value::as_str) == current.as_deref())
+    else {
+        return Err("当前账号已不在登录列表里，请重新登录".into());
+    };
+    slot["accessToken"] = json!(access);
+    if refresh.is_some() {
+        slot["refreshToken"] = json!(refresh);
+    }
+    slot["savedAt"] = json!(paths::now_ms());
+    write_store(&store)
 }
 
 /// 把 JWT 里能公开读的字段解出来（只用于显示账号，不验签）。
@@ -437,11 +595,7 @@ async fn refresh_token() -> Result<String, String> {
         .get("refreshToken")
         .and_then(Value::as_str)
         .map(str::to_string);
-    save_token(
-        &access,
-        new_refresh.as_deref().or(Some(rt.as_str())),
-        token.account.as_deref(),
-    )?;
+    update_current_token(&access, new_refresh.as_deref().or(Some(rt.as_str())))?;
     log_line("token 已刷新");
     Ok(access)
 }
@@ -1284,29 +1438,117 @@ fn snapshot(session: &Login) -> Value {
     json!({ "done": false, "status": "pending", "expiresIn": expires_in })
 }
 
-/// 当前登录态（不联网）。
+/// 当前登录态 + 本机已登录的全部账号（不联网）。
 pub fn account() -> Value {
-    match read_token() {
-        Some(token) => {
-            let claims = claims_of(&token.access);
-            let exp = claims.get("exp").and_then(Value::as_i64);
-            let now = paths::now_ms() / 1000;
+    account_view(&read_store())
+}
+
+/// `account` 的纯逻辑，测试可以直接塞一份内存里的账号列表。
+fn account_view(store: &Store) -> Value {
+    let now = paths::now_ms() / 1000;
+    let accounts: Vec<Value> = store
+        .accounts
+        .iter()
+        .map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+            let access = entry.get("accessToken").and_then(Value::as_str).unwrap_or("");
+            let exp = claims_of(access).get("exp").and_then(Value::as_i64);
             json!({
-                "loggedIn": true,
-                "account": token.account,
+                "id": id,
+                "account": entry.get("account").cloned().unwrap_or(Value::Null),
+                "current": store.current.as_deref() == Some(id),
                 "expiresAt": exp.map(|value| value * 1000),
                 "remainingDays": exp.map(|value| ((value - now) as f64 / 86400.0).floor() as i64),
-                "hasRefresh": token.refresh.is_some(),
+                "expired": exp.map(|value| value <= now).unwrap_or(false),
+                "hasRefresh": entry.get("refreshToken").and_then(Value::as_str).is_some(),
+                "savedAt": entry.get("savedAt").cloned().unwrap_or(Value::Null),
             })
-        }
-        None => json!({ "loggedIn": false }),
+        })
+        .collect();
+
+    // 顶部那行按「当前账号」渲染。current 指向的条目可能已被删掉，
+    // 这时按 current_entry 的同一口径退回第一条，面板才不会显示「未登录」。
+    let current = current_entry(store).and_then(|entry| {
+        let id = entry.get("id").and_then(Value::as_str)?;
+        accounts
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+            .cloned()
+    });
+    match current {
+        Some(item) => json!({
+            "loggedIn": true,
+            "account": item.get("account").cloned().unwrap_or(Value::Null),
+            "expiresAt": item.get("expiresAt").cloned().unwrap_or(Value::Null),
+            "remainingDays": item.get("remainingDays").cloned().unwrap_or(Value::Null),
+            "hasRefresh": item.get("hasRefresh").cloned().unwrap_or(json!(false)),
+            "currentId": item.get("id").cloned().unwrap_or(Value::Null),
+            "accounts": accounts,
+        }),
+        None => json!({ "loggedIn": false, "accounts": accounts }),
     }
 }
 
+/// 切换当前账号。切换只影响之后的请求，正在跑的流式回答不打断。
+pub fn switch_account(id: &str) -> Result<Value, String> {
+    let mut store = read_store();
+    let who = store
+        .accounts
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|item| item.get("account").and_then(Value::as_str))
+        .map(str::to_string)
+        .ok_or_else(|| "这个账号不在本机登录列表里".to_string())?;
+    store.current = Some(id.to_string());
+    write_store(&store)?;
+    // 探测结论按模型名缓存，换账号后「账号不支持」的判定可能变化，清掉重测。
+    let _ = fs::remove_file(probe_file());
+    log_line(&format!("切换账号：{who}"));
+    Ok(account())
+}
+
+/// 从本机移除一个账号。移除当前账号时自动切到列表里的下一个。
+pub fn remove_account(id: &str) -> Value {
+    let mut store = read_store();
+    if !drop_account(&mut store, id) {
+        return account();
+    }
+    if let Err(error) = write_store(&store) {
+        log_line(&format!("移除账号失败：{error}"));
+        return account();
+    }
+    let _ = fs::remove_file(probe_file());
+    log_line(&format!("移除账号 {id}"));
+    account()
+}
+
+/// `remove_account` 的纯逻辑：删完如果删的是当前账号，current 落到剩下的第一条。
+fn drop_account(store: &mut Store, id: &str) -> bool {
+    let before = store.accounts.len();
+    store
+        .accounts
+        .retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
+    let removed = store.accounts.len() != before;
+    if removed && store.current.as_deref() == Some(id) {
+        store.current = store
+            .accounts
+            .first()
+            .and_then(|item| item.get("id").and_then(Value::as_str))
+            .map(str::to_string);
+    }
+    removed
+}
+
+/// 退出当前账号。等价于「从列表里删掉当前这条」，其它账号原样保留。
 pub fn logout() -> Value {
-    let _ = fs::remove_file(token_file());
-    log_line("已退出登录");
-    json!({ "loggedIn": false })
+    let store = read_store();
+    let Some(id) = current_entry(&store)
+        .and_then(|entry| entry.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+    else {
+        return account();
+    };
+    remove_account(&id)
 }
 
 // ---------------------------------------------------------------------------
@@ -2608,5 +2850,94 @@ mod tests {
         assert!(url.starts_with("https://www.workbuddy.ai/"), "登录地址不在官方域名内：{url}");
         let login_id = started["loginId"].as_str().expect("没有 loginId");
         assert!(cancel_login(login_id));
+    }
+
+    // ── 多账号 ──────────────────────────────────────────────────────────────
+
+    /// 造一个只有 payload 有意义的 JWT —— 只用来解 sub/email，不验签。
+    fn fake_jwt(payload: Value) -> String {
+        use base64::Engine;
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).expect("序列化 payload"));
+        format!("eyJhbGciOiJub25lIn0.{body}.sig")
+    }
+
+    fn account_entry(id: &str, account: &str, access: &str) -> Value {
+        json!({
+            "id": id,
+            "account": account,
+            "accessToken": access,
+            "refreshToken": Value::Null,
+            "savedAt": 1,
+        })
+    }
+
+    #[test]
+    fn re_login_same_account_replaces_instead_of_appending() {
+        let first = fake_jwt(json!({"email": "a@b.c", "exp": 2_000_000_000i64}));
+        let second = fake_jwt(json!({"email": "a@b.c", "exp": 2_000_100_000i64}));
+        let mut store = Store { current: None, accounts: Vec::new() };
+
+        upsert_token(&mut store, &first, None, Some("a@b.c"));
+        upsert_token(&mut store, &second, Some("r2"), Some("a@b.c"));
+
+        assert_eq!(store.accounts.len(), 1, "同一账号再登一次不该多出一行");
+        assert_eq!(
+            store.accounts[0]["accessToken"].as_str(),
+            Some(second.as_str()),
+            "应当用新令牌覆盖旧令牌"
+        );
+        assert_eq!(store.current.as_deref(), Some("a@b.c"));
+    }
+
+    #[test]
+    fn second_account_is_appended_and_becomes_current() {
+        let a = fake_jwt(json!({"sub": "u1"}));
+        let b = fake_jwt(json!({"sub": "u2"}));
+        let mut store = Store { current: None, accounts: Vec::new() };
+
+        upsert_token(&mut store, &a, None, Some("a"));
+        upsert_token(&mut store, &b, None, Some("b"));
+
+        assert_eq!(store.accounts.len(), 2);
+        assert_eq!(store.current.as_deref(), Some("u2"), "新登录的账号立即生效");
+
+        let view = account_view(&store);
+        let list = view["accounts"].as_array().expect("accounts");
+        assert_eq!(
+            list.iter().filter(|item| item["current"] == json!(true)).count(),
+            1,
+            "同时只能有一个当前账号"
+        );
+        assert_eq!(view["account"], "b");
+    }
+
+    #[test]
+    fn missing_current_falls_back_to_the_first_account() {
+        // current 指向一条已不存在的记录（手改文件、旧版本残留）
+        let store = Store {
+            current: Some("gone".into()),
+            accounts: vec![
+                account_entry("u1", "a", "tok-a"),
+                account_entry("u2", "b", "tok-b"),
+            ],
+        };
+        assert_eq!(token_of(&store).map(|t| t.access).as_deref(), Some("tok-a"));
+        assert_eq!(account_view(&store)["account"], "a");
+    }
+
+    #[test]
+    fn dropping_current_account_switches_to_the_next_one() {
+        let mut store = Store {
+            current: Some("u1".into()),
+            accounts: vec![
+                account_entry("u1", "a", "tok-a"),
+                account_entry("u2", "b", "tok-b"),
+            ],
+        };
+        assert!(drop_account(&mut store, "u1"));
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.current.as_deref(), Some("u2"), "删掉当前账号后要落到剩下那条");
+        assert!(!drop_account(&mut store, "not-there"), "删不存在的 id 返回 false");
     }
 }

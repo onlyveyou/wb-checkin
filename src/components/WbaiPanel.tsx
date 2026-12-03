@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../api";
-import type { WbaiModels, WbaiStatus, WbaiVerdict } from "../types";
+import type { WbaiAccountEntry, WbaiModels, WbaiStatus, WbaiVerdict } from "../types";
 import { ErrorList } from "./ErrorList";
 
 const POLL_MS = 2500;
@@ -68,6 +68,8 @@ export default function WbaiPanel({
   onError: (text: string) => void;
 }) {
   const [status, setStatus] = useState<WbaiStatus | null>(null);
+  /// 本机登录过的全部账号。和 status 一起刷，切换后立刻能看到新顺序。
+  const [accounts, setAccounts] = useState<WbaiAccountEntry[]>([]);
   const [catalog, setCatalog] = useState<WbaiModels | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
@@ -82,7 +84,9 @@ export default function WbaiPanel({
 
   const pull = useCallback(async () => {
     try {
-      setStatus(await api.wbaiStatus());
+      const [next, info] = await Promise.all([api.wbaiStatus(), api.wbaiAccount()]);
+      setStatus(next);
+      setAccounts(info.accounts ?? []);
     } catch (error) {
       onError(String(error));
     }
@@ -294,45 +298,87 @@ export default function WbaiPanel({
 
       <div className="section-head">
         <h2>国际版账号</h2>
+        {accounts.length > 1 && (
+          <span className="sub">已登录 {accounts.length} 个 · 切换只影响之后的请求</span>
+        )}
       </div>
       <div className="panel settings">
+        {accounts.map((item) => (
+          <div className="row" key={item.id}>
+            <div>
+              <div className="row-label">
+                {item.account ?? "未知账号"}
+                {item.current && <span className="pill ok acct-badge">使用中</span>}
+                {item.expired && <span className="pill danger acct-badge">已过期</span>}
+              </div>
+              <div className="row-hint">
+                {item.expired
+                  ? "令牌已过期，要用这个账号得先移除再重新登录一次"
+                  : item.remainingDays != null
+                    ? `令牌还剩约 ${item.remainingDays} 天${item.hasRefresh ? "，到期前会自动续期" : "，没有续期凭据"}`
+                    : "令牌有效期未知"}
+              </div>
+            </div>
+            <div className="acct-actions">
+              {item.current ? (
+                <button
+                  className="btn sm"
+                  disabled={busy !== null}
+                  onClick={() => run("logout", () => api.wbaiLogout())}
+                >
+                  {busy === "logout" && <span className="spin" />}
+                  退出
+                </button>
+              ) : (
+                <>
+                  <button
+                    className="btn sm primary"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      run(`switch:${item.id}`, () => api.wbaiSwitchAccount(item.id))
+                    }
+                  >
+                    {busy === `switch:${item.id}` && <span className="spin" />}
+                    切换
+                  </button>
+                  <button
+                    className="btn sm"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      run(`remove:${item.id}`, () => api.wbaiRemoveAccount(item.id))
+                    }
+                  >
+                    {busy === `remove:${item.id}` && <span className="spin" />}
+                    移除
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        ))}
+
         <div className="row">
           <div>
-            <div className="row-label">
-              {login ? "等待浏览器登录" : loggedIn ? status?.account ?? "已登录" : "未登录"}
-            </div>
+            <div className="row-label">{login ? "等待浏览器登录" : "添加账号"}</div>
             <div className="row-hint">
               {login
-                ? `登录页已在系统浏览器打开，完成后这里会自动变成「已登录」。剩余 ${login.expiresIn} 秒。`
-                : loggedIn
-                  ? "登录态由本应用自己走一次独立授权拿到，和官方客户端的登录互不影响，不会把它挤下线。"
+                ? `登录页已在系统浏览器打开，完成后会自动加入列表并切过去。剩余 ${login.expiresIn} 秒。`
+                : accounts.length > 0
+                  ? "再登一个国际版账号，登完自动切换，随时可以切回来。多个账号互不影响，也不会把官方客户端挤下线。"
                   : "点右侧按钮会在浏览器打开国际版登录页。这一步只需要你的账号密码，不需要任何客户端里的文件。"}
             </div>
-            {loggedIn && !login && (
-              <div className="path">令牌只存在本机，权限 0600；有效期到期前可自动续期。</div>
+            {!login && accounts.length === 0 && (
+              <div className="path">登录态只存在本机，权限 0600；可以同时保存多个账号。</div>
             )}
           </div>
           {login ? (
             <button className="btn sm" disabled={busy !== null} onClick={cancelLogin}>
               取消
             </button>
-          ) : loggedIn ? (
-            <button
-              className="btn sm"
-              disabled={busy !== null}
-              onClick={() =>
-                run("logout", async () => {
-                  await api.wbaiLogout();
-                })
-              }
-            >
-              {busy === "logout" && <span className="spin" />}
-              退出登录
-            </button>
           ) : (
             <button className="btn sm primary" disabled={busy !== null} onClick={startLogin}>
               {busy === "login" && <span className="spin" />}
-              登录国际版
+              {accounts.length > 0 ? "添加账号" : "登录国际版"}
             </button>
           )}
         </div>
