@@ -4,12 +4,44 @@ import ReactDOM from "react-dom/client";
 import App from "../src/App";
 import PopoverApp from "../src/PopoverApp";
 import "../src/styles.css";
+// 预览与真机共用同一套主题层，否则预览看到的还是旧外观
+import "../src/theme-apple.css";
+import { applyMode, readMode, saveMode } from "../src/theme";
+
+// ?theme=light|dark|auto 让同一份预览能截出两种外观，便于对照检查
+const themeParam = new URLSearchParams(window.location.search).get("theme");
+if (themeParam === "light" || themeParam === "dark" || themeParam === "auto") {
+  saveMode(themeParam);
+}
+
+applyMode(readMode());
+
 
 const previewParams = new URLSearchParams(window.location.search);
 
 // 菜单栏面板预览：真实环境里它是 352×560 的独立透明窗口，
 // 这里用同样尺寸套一层底色，才能看出圆角与外描边的观感。
+// 截图核对时关掉过渡：headless 的虚拟时间不推进 CSS 过渡，
+// 会拍到「背景停在旧状态」的假象（真实运行没问题）。
+if (previewParams.get("noanim") === "1") {
+  const style = document.createElement("style");
+  style.textContent = "*,*::before,*::after{transition:none !important;animation:none !important}";
+  document.head.appendChild(style);
+}
+
 const isPopoverPreview = previewParams.get("pop") === "1";
+
+// ?tab=N 打开指定侧栏项，方便逐个面板截图核对（0=workbuddy, 1=本地 AI, 2=openCode…）
+// 必须放在 previewParams 声明之后：模块顶层引用未初始化的 const 会直接抛错。
+const tabParam = previewParams.get("tab");
+if (tabParam) {
+  const pick = () => {
+    const items = document.querySelectorAll<HTMLButtonElement>(".nav-item");
+    items[Number(tabParam)]?.click();
+  };
+  setTimeout(pick, 200);
+  setTimeout(pick, 900);
+}
 
 if (isPopoverPreview) {
   document.body.style.background = "#e9e6e0";
@@ -32,7 +64,8 @@ if (isPopoverPreview) {
     if (--tries > 0) window.setTimeout(announce, 50);
   };
   window.setTimeout(announce, 50);
-} else {
+} else if (previewParams.get("bare") !== "1") {
+  // ?bare=1 关掉这条提示，用于截 README / 文档配图（否则横幅会跟着进图）。
   const banner = document.createElement("div");
   banner.textContent = "浏览器预览模式 · 数据为演示内容，所有操作均不会真正执行";
   banner.style.cssText =
@@ -41,15 +74,6 @@ if (isPopoverPreview) {
     "padding:7px 20px;text-align:center;";
   document.body.prepend(banner);
 
-  // 预览专用：?tab=ai / ?tab=ferry 时自动切到对应标签页，便于无头浏览器直接截图复核。
-  const initialTab = previewParams.get("tab");
-  const tabIndex = initialTab === "ai" ? 1 : initialTab === "ferry" ? 2 : 0;
-  if (tabIndex > 0) {
-    window.setTimeout(() => {
-      const tabs = document.querySelectorAll<HTMLButtonElement>(".tabs .tab");
-      tabs[tabIndex]?.click();
-    }, 400);
-  }
 }
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(

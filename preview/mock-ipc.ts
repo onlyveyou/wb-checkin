@@ -10,6 +10,28 @@ const today = (() => {
   return `${now.getFullYear()}-${month}-${day}`;
 })();
 
+// 积分趋势的演示数据：14 天、三个账号。留两天为 0，让柱子有起伏而不是一排等高块。
+const demoUsage = (() => {
+  const shape = [86, 42, 128, 64, 0, 0, 173, 96, 55, 210, 132, 74, 0, 118];
+  const days = shape.map((credit, index) => {
+    const d = new Date(Date.now() - (13 - index) * 86_400_000);
+    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+      d.getDate(),
+    ).padStart(2, "0")}`;
+    return { date: iso, credit };
+  });
+  const cut = (from: number, to: number) =>
+    days.slice(from, to).map((d, i) => ({ ...d, credit: Math.round(d.credit * 0.6 + i * 3) }));
+  return {
+    days,
+    accounts: [
+      { id: "uid:10001", label: "主账号", ok: true, today: 118, week: 512, month: 1188, requests: 264, days: cut(0, 14) },
+      { id: "uid:10002", label: "小号 A", ok: true, today: 74, week: 331, month: 742, requests: 158, days: cut(0, 14) },
+      { id: "uid:10003", label: "小号 B", ok: false, message: "凭证已过期", today: 0, week: 42, month: 96, requests: 11, days: cut(0, 14) },
+    ],
+  };
+})();
+
 const accounts = [
   {
     id: "uid:10001",
@@ -148,6 +170,9 @@ const localAiServices = [
     tcpOnly: true,
     state: "ready",
     model: null,
+    modelId: null,
+    // 按需网关只做 TCP 探测，拿不到模型名，不能写进 WorkBuddy
+    inject: "unsupported",
     tasks: [],
     meta: null,
   },
@@ -160,6 +185,8 @@ const localAiServices = [
     tcpOnly: false,
     state: "ready",
     model: "Qwen3.8-27B-UD-Q4_K_M.gguf",
+    modelId: "mlx-community/Qwen3-1.7B-4bit",
+    inject: "off",
     meta: null,
     tasks: [
       {
@@ -182,6 +209,8 @@ const localAiServices = [
     tcpOnly: false,
     state: "down",
     model: null,
+    modelId: null,
+    inject: "offline",
     tasks: [],
     meta: null,
   },
@@ -194,6 +223,8 @@ const localAiServices = [
     tcpOnly: false,
     state: "ready",
     model: null,
+    modelId: null,
+    inject: "unsupported",
     tasks: [],
     meta: {
       version: "0.3.45",
@@ -235,6 +266,17 @@ const localAiConfig = {
 
 // 预览专用：带 ?ai=on 直接进「已启用」状态，方便用无头浏览器截取完整版式复核。
 localAiConfig.enabled = new URLSearchParams(window.location.search).get("ai") === "on";
+
+// 服务清单也要跟上：侧栏角标与页面副标题读的是 config.local_ai.services.length，
+// 只让 status 返回服务的话，界面会写「监控 0 个服务」却在下面列出四张卡片。
+localAiConfig.services = localAiServices.map((s) => ({
+  key: s.key,
+  port: s.port,
+  name: s.name,
+  desc: s.desc,
+  kind: s.kind as "gateway" | "llama" | "comfyui",
+  tcp_only: s.tcpOnly,
+}));
 
 let ferryRunning = true;
 
@@ -458,6 +500,18 @@ const routes: Record<string, Handler> = {
     },
     notes: [],
   }),
+  local_ai_inject: (_command, args) => ({
+    ok: true,
+    port: Number(args?.port ?? 0),
+    id: "mlx-community/Qwen3-1.7B-4bit",
+    state: "ours",
+    name: "本地 · Qwen3.8-27B-UD-Q4_K_M.gguf",
+  }),
+  local_ai_uninject: (_command, args) => ({
+    ok: true,
+    port: Number(args?.port ?? 0),
+    removed: 1,
+  }),
   local_ai_detect: () => ({
     deployed: true,
     ports: [
@@ -513,10 +567,21 @@ const routes: Record<string, Handler> = {
   ferry_selection: (_command, args) => ({ excludedModels: [String(args?.model ?? "")] }),
   ferry_set_proxy: (_command, args) => ({ useSystemProxy: Boolean(args?.enabled) }),
   ferry_logs: () => ({ file: "~/.wb-checkin/ferry/ferry.log", lines: ferryLogLines }),
-  // 积分趋势：预览里给空集，面板会显示"还没有用量数据"而不是一条报错横幅。
-  usage_cached: () => ({ days: [], accounts: [] }),
-  fetch_usage_all: () => ({ days: [], accounts: [] }),
+  // 积分趋势：造两周的演示数据，否则截图里只会是空态。
+  // 真实接口按「逐请求用量」聚合，这里直接给聚合后的日序列，形状与线上一致。
+  usage_cached: () => demoUsage,
+  fetch_usage_all: () => demoUsage,
   // 面板上的窗口动作在真实环境里由后端执行，预览里什么都不做。
+  sys_metrics: () => ({
+    diskPercent: 71.4,
+    diskTotal: 994_662_584_320,
+    diskUsed: 710_193_889_280,
+    netDown: 57_700,
+    netUp: 5_000,
+    cpuPercent: 21,
+    memPercent: 64,
+    items: ["net", "disk"],
+  }),
   popover_hide: () => null,
   popover_open_main: () => null,
   popover_resize: () => null,
@@ -539,6 +604,12 @@ const eventListeners = new Map<string, number>();
 const callCounts: Record<string, number> = {};
 
 const internals = {
+  // 窗口对象（getCurrentWindow）会读这两个字段，缺了就在渲染时抛 TypeError。
+  // 预览是单窗口，label 固定 main；面板预览靠 URL 参数分流，不需要真的多窗口。
+  metadata: {
+    currentWindow: { label: "main" },
+    currentWebview: { windowLabel: "main", label: "main" },
+  },
   transformCallback: (callback: unknown) => {
     callbackId += 1;
     (window as unknown as Record<string, unknown>)[`_${callbackId}`] = callback;

@@ -107,6 +107,9 @@ async fn probe_service(service: &LocalAiService) -> Value {
         "kind": kind_of(service),
         "tcpOnly": service.tcp_only,
         "model": Value::Null,
+        // 上游原始 id（`mlx-community/Qwen3-1.7B-4bit` 这种）。界面显示用 `model`，
+        // 写进 WorkBuddy 的 id 必须是这个 —— 那是客户端真正发上去的字符串。
+        "modelId": Value::Null,
         "tasks": [],
         // 非 llama.cpp 的补充信息（ComfyUI 的版本 / 设备 / 队列）。llama 服务为 null。
         "meta": Value::Null,
@@ -140,19 +143,25 @@ async fn fill_llama(out: &mut Value, port: u16) {
     };
     out["state"] = json!("ready");
 
-    if let Some(name) = models
+    if let Some(first) = models
         .get("models")
         .and_then(Value::as_array)
         .and_then(|list| list.first())
-        .and_then(|first| first.get("name"))
-        .and_then(Value::as_str)
     {
-        // llama.cpp 给的是完整路径，界面只关心文件名
-        let short = Path::new(name)
-            .file_name()
-            .map(|part| part.to_string_lossy().to_string())
-            .unwrap_or_else(|| name.to_string());
-        out["model"] = json!(short);
+        if let Some(id) = first.get("id").and_then(Value::as_str) {
+            out["modelId"] = json!(id);
+        }
+        if let Some(name) = first.get("name").and_then(Value::as_str) {
+            // llama.cpp 给的是完整路径，界面只关心文件名
+            let short = Path::new(name)
+                .file_name()
+                .map(|part| part.to_string_lossy().to_string())
+                .unwrap_or_else(|| name.to_string());
+            out["model"] = json!(short);
+            if out["modelId"].is_null() {
+                out["modelId"] = json!(name);
+            }
+        }
     }
 
     if let Some(slots) = http_json(port, "/slots")
@@ -952,6 +961,24 @@ pub async fn status() -> Value {
         .await
         .unwrap_or_else(|_| (false, Vec::new()));
 
+    // 「能不能一键配到 WorkBuddy」：只对 OpenAI 兼容且当前活着的 llama 后端成立。
+    // ComfyUI 是出图的、网关是 TCP-only 探不到模型名，两种情况都不给按钮。
+    for item in results.iter_mut() {
+        let kind = item["kind"].as_str().unwrap_or("llama").to_string();
+        let port = item["port"].as_u64().unwrap_or(0) as u16;
+        let state = if kind != "llama" {
+            "unsupported"
+        } else if item["state"] != json!("ready") {
+            "offline"
+        } else {
+            match item["modelId"].as_str() {
+                Some(id) => crate::models::local_state(port, id),
+                None => "unsupported",
+            }
+        };
+        item["inject"] = json!(state);
+    }
+
     let mut tasks = Vec::new();
     for service in &results {
         if let Some(list) = service["tasks"].as_array() {
@@ -1072,6 +1099,68 @@ pub async fn detect() -> Value {
         "logFiles": log_files,
         "smctemp": smctemp,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 一键配置到 WorkBuddy
+// ---------------------------------------------------------------------------
+
+/// 从配置或进程扫描里找到这个端口对应的服务。
+fn find_service(port: u16) -> Option<LocalAiService> {
+    let config = paths::load_config().local_ai;
+    if let Some(service) = config.services.into_iter().find(|item| item.port == port) {
+        return Some(service);
+    }
+    discovered_services()
+        .into_iter()
+        .find(|item| item.port == port)
+}
+
+/// 把一个本地 llama.cpp 后端写进 WorkBuddy 的模型列表。
+///
+/// 不缓存探活结果：用户点按钮的时刻就是判断依据，「几分钟前它在跑」不算数 ——
+/// 写进去的是一条指向本机端口的条目，后端没起就是死链。
+pub async fn inject(port: u16) -> Result<Value, String> {
+    let service = find_service(port).ok_or_else(|| format!("监控清单里没有 :{port} 这个后端"))?;
+    if kind_of(&service) != "llama" {
+        return Err("只有 llama.cpp 这类 OpenAI 兼容后端能写进 WorkBuddy；ComfyUI 是出图的，也没有 /v1/chat/completions".into());
+    }
+    let status = probe_service(&service).await;
+    if status["state"] != json!("ready") {
+        return Err(format!(":{port} 现在没有响应，先把后端启动起来再配置"));
+    }
+    let model_id = status["modelId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if model_id.is_empty() {
+        return Err("拿不到模型名，写进 WorkBuddy 也没法选中".into());
+    }
+    let display = status["model"].as_str().unwrap_or(&model_id).to_string();
+    let (id, state) = crate::models::inject_local(port, &model_id, &display)?;
+    json_log(&format!("一键配置 :{port} → WorkBuddy（{state}）：{id}"));
+    Ok(json!({
+        "ok": true,
+        "port": port,
+        "id": id,
+        "state": state,
+        "name": format!("本地 · {display}"),
+    }))
+}
+
+/// 从 WorkBuddy 里摘掉本程序为这个端口写的条目。手写的条目不动。
+pub fn uninject(port: u16) -> Value {
+    let removed = crate::models::remove_local(port);
+    if removed > 0 {
+        json_log(&format!("已从 WorkBuddy 移除 :{port} 的本地模型"));
+    }
+    json!({ "ok": true, "port": port, "removed": removed })
+}
+
+/// 本地 AI 这边没有自己的日志文件，借用 models.log —— 写模型列表的事都在那里。
+fn json_log(text: &str) {
+    crate::models::log_line(text);
 }
 
 /// 只改本地 AI 这几项，其余配置原样保留。

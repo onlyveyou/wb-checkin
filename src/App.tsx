@@ -31,6 +31,8 @@ import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
 import { channelTab } from "./components/ErrorList";
 import { PushToast, type PushItem } from "./components/PushToast";
+import { NavIcon, ThemeIcon } from "./components/Icons";
+import { THEME_MODES, useThemeMode } from "./theme";
 
 /**
  * 这条任务能不能被自动代做（决定是否显示「去体验」）。
@@ -129,8 +131,52 @@ const MENUBAR_OPTIONS: { key: string; label: string; hint: string }[] = [
 
 type Tab = "checkin" | "ai" | "ferry" | "wbai" | "freehub" | "orcaterm" | "doubao" | "antigravity";
 
+/**
+ * 左侧导航：原来横排的 8 枚标签按「账号 / 模型通道 / 工具」三组归类。
+ * 顺序即分组内的展示顺序；`hint` 只进 title，不占界面位置。
+ */
+const NAV_GROUPS: { title: string; items: { key: Tab; label: string; hint: string }[] }[] = [
+  {
+    title: "账号",
+    items: [
+      { key: "checkin", label: "workbuddy", hint: "多账号每日自动签到与成长中心" },
+      { key: "ai", label: "本地 AI 监控", hint: "只读本机推理服务与日志，不改任何东西" },
+    ],
+  },
+  {
+    title: "模型通道",
+    items: [
+      { key: "ferry", label: "openCode", hint: "借 opencode 的免费模型，需要 Node 22+" },
+      { key: "wbai", label: "workbuddyAI", hint: "借 workbuddyAI 账号的额度，可多账号切换" },
+      { key: "freehub", label: "Any", hint: "接任意 OpenAI 兼容上游，需要本机网关" },
+    ],
+  },
+  {
+    title: "工具",
+    items: [
+      { key: "orcaterm", label: "OrcaTerm", hint: "终端侧模型接入" },
+      { key: "doubao", label: "豆包", hint: "豆包账号与网关" },
+      { key: "antigravity", label: "Antigravity", hint: "Antigravity 账号与网关" },
+    ],
+  },
+];
+
+/** 右侧页面标题。副标题按当前状态现算，见组件里的 `pageSub`。 */
+const PAGE_TITLE: Record<Tab, string> = {
+  checkin: "workbuddy",
+  ai: "本地 AI 监控",
+  ferry: "openCode",
+  wbai: "workbuddyAI",
+  freehub: "Any",
+  orcaterm: "OrcaTerm",
+  doubao: "豆包",
+  antigravity: "Antigravity",
+};
+
 export default function App() {
   const [tab, setTab] = useState<Tab>("checkin");
+  /** 外观：跟随系统 / 浅色 / 深色。存 localStorage，写 <html data-theme>。 */
+  const [themeMode, setThemeMode] = useThemeMode();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [config, setConfigState] = useState<AppConfig>(INITIAL_CONFIG);
   /** 后端当前认定的客户端路径（自动探测结果，只读展示）。 */
@@ -807,80 +853,128 @@ export default function App() {
     };
   }, []);
 
-  return (
-    <div className="shell">
-      <div className="titlebar" data-tauri-drag-region>
-        <div data-tauri-drag-region>
-          <h1 style={{ display: "inline" }}>WB 签到</h1>
-          <span className="sub">多账号每日自动签到</span>
-        </div>
-        {tab === "checkin" ? (
-          <button className="btn sm" onClick={() => setDialogOpen(true)}>
-            添加账号
-          </button>
-        ) : tab === "ferry" ? (
-          <span className="sub">可选功能 · 需要 Node 22+</span>
-        ) : tab === "freehub" ? (
-          <span className="sub">可选功能 · 需要本机网关</span>
-        ) : (
-          <span className="sub">可选功能 · 默认关闭</span>
-        )}
-      </div>
+  /**
+   * 页面副标题：一手当状态摘要，一手接住原来挂在标题栏右侧的「可选功能」提示。
+   * 只写已经拿到的数，拿不到就说状态，不编。
+   */
+  const pageSub =
+    tab === "checkin"
+      ? `${accounts.length} 个账号 · 今日已签 ${stats.done}${
+          stats.pending > 0 ? ` · 待签 ${stats.pending}` : ""
+        }`
+      : tab === "ai"
+        ? config.local_ai.enabled
+          ? `已启用 · 监控 ${config.local_ai.services.length} 个服务`
+          : "未启用 · 只读本机推理服务与日志"
+        : tab === "ferry"
+          ? "需要 Node 22+ · 借 openCode 的免费模型"
+          : tab === "wbai"
+            ? "可多账号切换 · 借 workbuddyAI 账号的额度"
+            : tab === "freehub"
+              ? "需要本机网关 8901 · 接任意 OpenAI 兼容上游"
+              : tab === "orcaterm"
+                ? "终端侧模型接入"
+                : tab === "doubao"
+                  ? "豆包账号与网关"
+                  : "Antigravity 账号接入";
 
-      <div className="content">
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand" data-tauri-drag-region>
+          {/* 与 Dock / dmg 里的应用图标同一套几何：石墨圆角方块 + 反白折线 W。
+              viewBox 裁到图标主体（100~924），否则在 26px 里 W 只占一半宽度。 */}
+          <span className="brand-mark" aria-hidden="true">
+            <svg viewBox="100 100 824 824" width="26" height="26">
+              <polyline
+                points="284,362 386,674 512,452 638,674 740,362"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="92"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+          <span className="brand-text" data-tauri-drag-region>
+            <span className="brand-name">WB 签到</span>
+            <span className="brand-sub">多账号 · 模型通道</span>
+          </span>
+        </div>
+
+        <nav className="nav">
+          {NAV_GROUPS.map((group) => (
+            <div className="nav-group" key={group.title}>
+              <div className="nav-title">{group.title}</div>
+              {group.items.map((item) => {
+                // 角标只放已经拿在手里的数（账号数 / 监控中的服务数），
+                // 拿不到就不显示，不为了让菜单好看去编状态。
+                const meta =
+                  item.key === "checkin"
+                    ? accounts.length > 0
+                      ? `${accounts.length}`
+                      : ""
+                    : item.key === "ai" && config.local_ai.enabled
+                      ? `${config.local_ai.services.length}`
+                      : "";
+                return (
+                  <button
+                    key={item.key}
+                    className={`nav-item${tab === item.key ? " on" : ""}`}
+                    onClick={() => setTab(item.key)}
+                    title={item.hint}
+                    aria-current={tab === item.key ? "page" : undefined}
+                  >
+                    <span className="nav-ico">
+                      <NavIcon name={item.key} />
+                    </span>
+                    <span className="nav-label">{item.label}</span>
+                    {meta && <span className="nav-meta">{meta}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+
+        {/* 外观：与 macOS 的分段控件同形，选中段浮起 */}
+        <div className="appearance" role="group" aria-label="外观">
+          {THEME_MODES.map((item) => (
+            <button
+              key={item.mode}
+              className={themeMode === item.mode ? "on" : ""}
+              onClick={() => setThemeMode(item.mode)}
+              title={item.hint}
+              aria-pressed={themeMode === item.mode}
+            >
+              <ThemeIcon mode={item.mode} />
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="side-foot">关闭窗口不退出 · 常驻菜单栏</div>
+      </aside>
+
+      <div className="main">
+        <header className="page-head" data-tauri-drag-region>
+          <div className="page-title" data-tauri-drag-region>
+            <h1>{PAGE_TITLE[tab]}</h1>
+            <span className="page-sub">{pageSub}</span>
+          </div>
+          {tab === "checkin" && (
+            <button className="btn sm" onClick={() => setDialogOpen(true)}>
+              添加账号
+            </button>
+          )}
+        </header>
+
+        <div className="content">
         {banner && (
           <div className={`banner${banner.kind === "ok" ? "" : ` ${banner.kind}`}`}>
             <span>{banner.text}</span>
           </div>
         )}
-
-        <div className="tabs">
-          <button
-            className={`tab${tab === "checkin" ? " on" : ""}`}
-            onClick={() => setTab("checkin")}
-          >
-            账号签到
-          </button>
-          <button className={`tab${tab === "ai" ? " on" : ""}`} onClick={() => setTab("ai")}>
-            本地 AI
-          </button>
-          <button
-            className={`tab${tab === "ferry" ? " on" : ""}`}
-            onClick={() => setTab("ferry")}
-          >
-            openCode
-          </button>
-          <button
-            className={`tab${tab === "wbai" ? " on" : ""}`}
-            onClick={() => setTab("wbai")}
-          >
-            workbuddyAI
-          </button>
-          <button
-            className={`tab${tab === "freehub" ? " on" : ""}`}
-            onClick={() => setTab("freehub")}
-          >
-            Any
-          </button>
-          <button
-            className={`tab${tab === "orcaterm" ? " on" : ""}`}
-            onClick={() => setTab("orcaterm")}
-          >
-            OrcaTerm
-          </button>
-          <button
-            className={`tab${tab === "doubao" ? " on" : ""}`}
-            onClick={() => setTab("doubao")}
-          >
-            豆包
-          </button>
-          <button
-            className={`tab${tab === "antigravity" ? " on" : ""}`}
-            onClick={() => setTab("antigravity")}
-          >
-            Antigravity
-          </button>
-        </div>
 
         {tab === "orcaterm" ? (
           <OrcaTermPanel active={tab === "orcaterm"} onError={showError} />
@@ -909,50 +1003,57 @@ export default function App() {
             <div className="label">账号总数</div>
           </div>
           <div className="stat">
-            <div className="value ok">{stats.done}</div>
-            <div className="label">今日已签</div>
+            <div className="value">{stats.done}</div>
+            <div className="label">
+              <span className="dot ok" />
+              今日已签
+            </div>
           </div>
           <div className="stat">
-            <div className="value pending">{stats.pending}</div>
-            <div className="label">待签到</div>
+            <div className="value">{stats.pending}</div>
+            <div className="label">
+              <span className="dot warn" />
+              待签到
+            </div>
           </div>
           {stats.failed > 0 && (
             <div className="stat">
-              <div className="value" style={{ color: "var(--danger)" }}>
-                {stats.failed}
+              <div className="value">{stats.failed}</div>
+              <div className="label">
+                <span className="dot danger" />
+                失败
               </div>
-              <div className="label">失败</div>
             </div>
           )}
           <div className="spacer" />
-          <button
-            className="btn"
-            style={{ marginRight: 8 }}
-            onClick={runGrowth}
-            disabled={growthRunning || accounts.length === 0}
-            title="旅行领奖 / 盲盒 / 任务领取（三个动作各自容错）"
-          >
-            {growthRunning && <span className="spin" />}
-            {growthRunning ? "领取中" : "今日全领"}
-          </button>
-          <button
-            className="btn"
-            style={{ marginRight: 8 }}
-            onClick={loadCreditsAll}
-            disabled={creditsLoadingAll || accounts.length === 0}
-            title="查询所有账号的积分余额（只读，不消耗积分）"
-          >
-            {creditsLoadingAll && <span className="spin" />}
-            {creditsLoadingAll ? "查询中" : "刷新积分"}
-          </button>
-          <button className="btn primary" onClick={runAll} disabled={running || accounts.length === 0}>
-            {running && <span className="spin" />}
-            {running
-              ? progress
-                ? `签到中 ${progress.index}/${progress.total}`
-                : "签到中"
-              : "全部签到"}
-          </button>
+          <div className="ov-actions">
+            <button
+              className="btn"
+              onClick={runGrowth}
+              disabled={growthRunning || accounts.length === 0}
+              title="旅行领奖 / 盲盒 / 任务领取（三个动作各自容错）"
+            >
+              {growthRunning && <span className="spin" />}
+              {growthRunning ? "领取中" : "今日全领"}
+            </button>
+            <button
+              className="btn"
+              onClick={loadCreditsAll}
+              disabled={creditsLoadingAll || accounts.length === 0}
+              title="查询所有账号的积分余额（只读，不消耗积分）"
+            >
+              {creditsLoadingAll && <span className="spin" />}
+              {creditsLoadingAll ? "查询中" : "刷新积分"}
+            </button>
+            <button className="btn primary" onClick={runAll} disabled={running || accounts.length === 0}>
+              {running && <span className="spin" />}
+              {running
+                ? progress
+                  ? `签到中 ${progress.index}/${progress.total}`
+                  : "签到中"
+                : "全部签到"}
+            </button>
+          </div>
         </div>
 
         <div className="section-head">
@@ -1412,6 +1513,7 @@ export default function App() {
         </div>
           </>
         )}
+        </div>
       </div>
 
       {dialogOpen && (

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """生成 macOS 菜单栏托盘图标。
 
-设计：圆角方形描边 + 中心对勾，语义为「每日签到」。
+设计：一条折线勾出的 W（与应用图标同一套几何），单色、无底色块。
+
+菜单栏里不能有底色块 —— 模板图只保留 alpha，系统按自己的配色染色，
+带底色的方形会变成一大块实心色，所以这里只画笔画本身。
 输出为**模板图**（template image）：只有 alpha 通道有意义，RGB 恒为黑，
 由系统按菜单栏深浅色自动反色，因此在浅色/深色菜单栏下都清晰。
 
@@ -32,14 +35,6 @@ OUT = Path(__file__).resolve().parent.parent / "src-tauri" / "icons" / "tray.png
 # ---------------------------------------------------------------------------
 
 
-def sd_round_rect(px, py, cx, cy, hw, hh, r):
-    """点到圆角矩形边界的最短有符号距离。hw/hh 为半宽/半高。"""
-    qx = abs(px - cx) - (hw - r)
-    qy = abs(py - cy) - (hh - r)
-    ax, ay = max(qx, 0.0), max(qy, 0.0)
-    return math.hypot(ax, ay) + min(max(qx, qy), 0.0) - r
-
-
 def sd_segment(px, py, ax, ay, bx, by):
     """点到线段的最短距离。"""
     vx, vy = bx - ax, by - ay
@@ -53,21 +48,28 @@ def sd_segment(px, py, ax, ay, bx, by):
 # 形状定义（归一化到 0..1 的设计坐标，再乘以 SIZE）
 # ---------------------------------------------------------------------------
 
-FRAME = dict(cx=0.500, cy=0.500, hw=0.400, hh=0.380, r=0.165, stroke=0.100)
-# 对勾：两段折线，端点为设计坐标
-CHECK = [(0.270, 0.510), (0.430, 0.670), (0.740, 0.350)]
-CHECK_STROKE = 0.105
+# 折线 W：与 app-icon.svg 同一形状，只是按 72 网格排布（0..1 归一化）。
+# 顶点 9,20 / 22,52 / 36,32 / 50,52 / 63,20 —— 左右各留 12.5% 边距，
+# 菜单栏图标太满会顶到相邻项。
+W_POINTS = [
+    (0.1250, 0.2778),
+    (0.3056, 0.7222),
+    (0.5000, 0.4444),
+    (0.6944, 0.7222),
+    (0.8750, 0.2778),
+]
+# 笔画宽度：7.5/72。菜单栏实际只有 18pt，细了会糊成灰线
+W_STROKE = 0.1042
 
 
 def coverage(x, y):
-    """设计坐标下的点是否落在图形内（返回 0/1，由调用方做超采样平均）。"""
-    frame = FRAME
-    d = sd_round_rect(x, y, frame["cx"], frame["cy"], frame["hw"], frame["hh"], frame["r"])
-    if abs(d) <= frame["stroke"] / 2:
-        return True
+    """设计坐标下的点是否落在图形内（返回 0/1，由调用方做超采样平均）。
 
-    half = CHECK_STROKE / 2
-    for (ax, ay), (bx, by) in zip(CHECK, CHECK[1:]):
+    圆头圆角在这里是免费的：把每一段当成「半径为 half 的胶囊」取并集，
+    线段端点自然就是半圆，拐点自然就是圆角。
+    """
+    half = W_STROKE / 2
+    for (ax, ay), (bx, by) in zip(W_POINTS, W_POINTS[1:]):
         if sd_segment(x, y, ax, ay, bx, by) <= half:
             return True
     return False

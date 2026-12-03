@@ -992,6 +992,18 @@ fn set_local_ai_config(
     localai::update_config(enabled, log_dir, smctemp_path)
 }
 
+/// 把本地 llama.cpp 后端一键写进 WorkBuddy 的模型列表。
+#[tauri::command]
+async fn local_ai_inject(port: u16) -> Result<Value, String> {
+    localai::inject(port).await
+}
+
+/// 把本程序写进去的那条本地模型摘掉。
+#[tauri::command]
+fn local_ai_uninject(port: u16) -> Value {
+    localai::uninject(port)
+}
+
 // ---------------------------------------------------------------------------
 // 模型摆渡
 //
@@ -1882,6 +1894,8 @@ pub fn run() {
             local_ai_detect,
             local_ai_tail,
             set_local_ai_config,
+            local_ai_inject,
+            local_ai_uninject,
             sys_metrics,
             set_menubar_items,
             ferry_status,

@@ -53,7 +53,7 @@ fn log_file() -> PathBuf {
 }
 
 #[cfg(not(test))]
-fn log_line(text: &str) {
+pub(crate) fn log_line(text: &str) {
     use std::io::Write;
     let path = log_file();
     if let Some(dir) = path.parent() {
@@ -69,7 +69,7 @@ fn log_line(text: &str) {
 
 /// 单元测试跑在本机，别把测试用的临时路径写进用户真实的 `models.log`。
 #[cfg(test)]
-fn log_line(text: &str) {
+pub(crate) fn log_line(text: &str) {
     let _ = text;
 }
 
@@ -466,6 +466,299 @@ pub fn spawn_watchdog() {
         .ok();
 }
 
+// ---------------------------------------------------------------------------
+// 本地 AI 一键配置到 WorkBuddy
+// ---------------------------------------------------------------------------
+//
+// 本地 AI 监控本身只读，不改任何配置。但 llama.cpp 的 `/v1` 本来就是 OpenAI 兼容
+// 的，用户在 WorkBuddy 里手写过同样的条目（见 models.json 里 :8081 那条）——
+// 既然监控已经知道端口和模型名，就没有理由让人再抄一遍。
+//
+// 与其它渠道的区别：这里写的条目**不会**被巡查清掉。本地后端是按需起的，
+// 停了不等于「用户不要这个模型」，自动摘掉反而要在每次开机后重新配一遍。
+
+/// 本程序写的本地 AI 条目带这个标记。只认自己写的 —— 用户手写过一模一样的
+/// 条目时一条都不改，界面上也不给「移除」。
+const LOCAL_OWNER_FIELD: &str = "wbCheckinOwner";
+const LOCAL_OWNER: &str = "local-ai";
+
+/// 从 `url` 里取端口。只认 `http://host:port/...` 这种形态。
+fn port_of_url(item: &Value) -> Option<u16> {
+    let url = item.get("url").and_then(Value::as_str)?;
+    url.split("://")
+        .nth(1)?
+        .split('/')
+        .next()?
+        .rsplit(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn is_ours_local(item: &Value) -> bool {
+    item.get(LOCAL_OWNER_FIELD).and_then(Value::as_str) == Some(LOCAL_OWNER)
+}
+
+fn read_list(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|document| match document {
+            Value::Array(items) => items,
+            Value::Object(object) => object
+                .get("models")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default()
+}
+
+/// 这个本地后端在 WorkBuddy 里的状态。
+///
+/// - `ours`    本程序写的，可以移除
+/// - `present` 列表里已经有同 id 同端口的条目，但是用户手写的 —— 能用，别动
+/// - `off`     还没写
+pub fn local_state(port: u16, model_id: &str) -> &'static str {
+    local_state_in(&models_path(), port, model_id)
+}
+
+fn local_state_in(path: &Path, port: u16, model_id: &str) -> &'static str {
+    let list = read_list(path);
+    if list
+        .iter()
+        .any(|item| is_ours_local(item) && port_of_url(item) == Some(port))
+    {
+        return "ours";
+    }
+    if list.iter().any(|item| {
+        item.get("id").and_then(Value::as_str) == Some(model_id) && port_of_url(item) == Some(port)
+    }) {
+        return "present";
+    }
+    "off"
+}
+
+/// 把一个本地后端写进 WorkBuddy 的模型列表。返回 `(写入的 id, 状态)`。
+pub fn inject_local(port: u16, model_id: &str, display: &str) -> Result<(String, &'static str), String> {
+    upsert_local(&models_path(), port, model_id, display)
+}
+
+fn upsert_local(
+    path: &Path,
+    port: u16,
+    model_id: &str,
+    display: &str,
+) -> Result<(String, &'static str), String> {
+    // 与其它渠道共用一把锁：用户点「一键配置」的同时，巡查 / 摆渡也可能在写。
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    for attempt in 0..3 {
+        let original = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "[]".to_string(),
+            Err(error) => return Err(format!("读 models.json 失败：{error}")),
+        };
+        let document: Value = serde_json::from_str(&original)
+            .map_err(|error| format!("models.json 不是合法 JSON，没有改动：{error}"))?;
+        let (list, mut wrapper) = match document {
+            Value::Array(items) => (items, None),
+            Value::Object(object) => {
+                let items = object
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                (items, Some(object))
+            }
+            _ => return Err("models.json 结构不认识，没有改动".to_string()),
+        };
+
+        // 用户手写过同一个后端：保持原样，不重复加一条，也不接管归它。
+        let hand_written = list.iter().any(|item| {
+            !is_ours_local(item)
+                && item.get("id").and_then(Value::as_str) == Some(model_id)
+                && port_of_url(item) == Some(port)
+        });
+        if hand_written {
+            return Ok((model_id.to_string(), "present"));
+        }
+
+        // 先摘掉上一次写的（同一个端口）：换模型、或重复点按钮，都只该留一条。
+        let mut replaced: Vec<String> = Vec::new();
+        let mut kept: Vec<Value> = Vec::new();
+        for item in list {
+            if is_ours_local(&item) && port_of_url(&item) == Some(port) {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    replaced.push(id.to_string());
+                }
+                continue;
+            }
+            kept.push(item);
+        }
+
+        let taken: std::collections::HashSet<String> = kept
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        // 同一个模型文件可能同时挂在两个端口上：id 撞了就加端口后缀。
+        // llama.cpp 不校验 model 字段，后缀只影响显示不影响到转发。
+        let id = if taken.contains(model_id) {
+            format!("{model_id}@{port}")
+        } else {
+            model_id.to_string()
+        };
+        if taken.contains(&id) {
+            return Err(format!("模型 id 冲突（{id} 已在列表里），没有改动"));
+        }
+
+        let entry = serde_json::json!({
+            "id": id,
+            "name": format!("本地 · {display}"),
+            "vendor": "Custom",
+            "url": format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            "apiKey": "local",
+            "maxInputTokens": Value::Null,
+            "maxOutputTokens": Value::Null,
+            "supportsToolCall": false,
+            "supportsImages": false,
+            "supportsReasoning": false,
+            "useCustomProtocol": false,
+            LOCAL_OWNER_FIELD: LOCAL_OWNER,
+        });
+
+        let mut combined = kept;
+        combined.push(entry);
+        let text = match wrapper.as_mut() {
+            Some(object) => {
+                object.insert("models".into(), Value::Array(combined));
+                if let Some(available) = object
+                    .get_mut("availableModels")
+                    .and_then(Value::as_array_mut)
+                {
+                    available.retain(|value| {
+                        value
+                            .as_str()
+                            .map(|value| !replaced.iter().any(|gone| gone == value))
+                            .unwrap_or(true)
+                    });
+                    if !available.iter().any(|value| value.as_str() == Some(id.as_str())) {
+                        available.push(Value::String(id.clone()));
+                    }
+                }
+                serde_json::to_string_pretty(&Value::Object(object.clone()))
+            }
+            None => serde_json::to_string_pretty(&Value::Array(combined)),
+        };
+        let Ok(text) = text else {
+            return Err("序列化 models.json 失败".to_string());
+        };
+
+        // 别人在这几毫秒里改过就重来，最多三轮 —— 和清理走同一条规矩：绝不硬写。
+        if let Ok(current) = fs::read_to_string(path) {
+            if current != original {
+                if attempt == 2 {
+                    return Err("models.json 正在被其它程序修改，稍后重试".to_string());
+                }
+                continue;
+            }
+        }
+        if path.exists() {
+            backup(path);
+        }
+        replace_file(path, &text).map_err(|error| format!("写 models.json 失败：{error}"))?;
+        return Ok((id, "ours"));
+    }
+    Err("models.json 一直在变，稍后重试".to_string())
+}
+
+/// 从 WorkBuddy 里摘掉本程序为这个端口写的条目。只动带标记的，手写的不碰。
+pub fn remove_local(port: u16) -> usize {
+    remove_local_in(&models_path(), port)
+}
+
+fn remove_local_in(path: &Path, port: u16) -> usize {
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for attempt in 0..3 {
+        let Ok(original) = fs::read_to_string(path) else {
+            return 0;
+        };
+        let Ok(document) = serde_json::from_str::<Value>(&original) else {
+            return 0;
+        };
+        let (list, mut wrapper) = match document {
+            Value::Array(items) => (items, None),
+            Value::Object(object) => {
+                let items = object
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                (items, Some(object))
+            }
+            _ => return 0,
+        };
+        let removed: Vec<String> = list
+            .iter()
+            .filter(|item| is_ours_local(item) && port_of_url(item) == Some(port))
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if removed.is_empty() {
+            return 0;
+        }
+        let kept: Vec<Value> = list
+            .into_iter()
+            .filter(|item| !(is_ours_local(item) && port_of_url(item) == Some(port)))
+            .collect();
+
+        let text = match wrapper.as_mut() {
+            Some(object) => {
+                object.insert("models".into(), Value::Array(kept));
+                if let Some(available) = object
+                    .get_mut("availableModels")
+                    .and_then(Value::as_array_mut)
+                {
+                    available.retain(|value| {
+                        value
+                            .as_str()
+                            .map(|value| !removed.iter().any(|gone| gone == value))
+                            .unwrap_or(true)
+                    });
+                }
+                serde_json::to_string_pretty(&Value::Object(object.clone()))
+            }
+            None => serde_json::to_string_pretty(&Value::Array(kept)),
+        };
+        let Ok(text) = text else {
+            return 0;
+        };
+        if let Ok(current) = fs::read_to_string(path) {
+            if current != original {
+                if attempt == 2 {
+                    return 0;
+                }
+                continue;
+            }
+        }
+        backup(path);
+        if replace_file(path, &text).is_err() {
+            return 0;
+        }
+        log_line(&format!(
+            "本地 AI（:{port}）从 models.json 摘掉 {} 条：{}",
+            removed.len(),
+            removed.join(", ")
+        ));
+        return removed.len();
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +874,78 @@ mod tests {
         assert!(!stash.exists(), "贴回后暂存文件应清掉");
         assert_eq!(restore_in(&path, &stash), 0, "重复恢复不能重复添加");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── 本地 AI 一键配置 ────────────────────────────────────────────────────
+
+    #[test]
+    fn inject_local_writes_one_entry_and_is_idempotent() {
+        let path = temp_models(json!([]));
+        let (id, state) = upsert_local(&path, 8081, "mlx-community/Qwen3-1.7B-4bit", "Qwen3-1.7B-4bit")
+            .expect("应写入");
+        assert_eq!(state, "ours");
+        assert_eq!(id, "mlx-community/Qwen3-1.7B-4bit");
+
+        let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["url"], json!("http://127.0.0.1:8081/v1/chat/completions"));
+        assert_eq!(items[0]["apiKey"], json!("local"));
+        assert_eq!(items[0]["name"], json!("本地 · Qwen3-1.7B-4bit"));
+
+        // 再点一次：还是只有一条，id 不变（名字跟随后端当前的模型名刷新）
+        let (again, _) = upsert_local(&path, 8081, "mlx-community/Qwen3-1.7B-4bit", "Qwen3").unwrap();
+        assert_eq!(again, id);
+        let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(local_state_in(&path, 8081, "mlx-community/Qwen3-1.7B-4bit"), "ours");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn inject_local_leaves_a_hand_written_entry_alone() {
+        // 用户在自定义模型里手写过同一个后端：能用，但不归本程序管
+        let path = temp_models(json!([
+            {"id": "mlx-community/Qwen3-1.7B-4bit", "name": "我自己的", "url": "http://127.0.0.1:8081/v1/chat/completions"}
+        ]));
+        let (id, state) = upsert_local(&path, 8081, "mlx-community/Qwen3-1.7B-4bit", "Qwen3").unwrap();
+        assert_eq!(state, "present");
+        assert_eq!(id, "mlx-community/Qwen3-1.7B-4bit");
+        let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "不能重复写一条");
+        assert_eq!(list[0]["name"], json!("我自己的"), "手写条目的字段不能改");
+        // 手写条目也不该被移除按钮删掉
+        assert_eq!(remove_local_in(&path, 8081), 0);
+        assert_eq!(local_state_in(&path, 8081, "mlx-community/Qwen3-1.7B-4bit"), "present");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn same_model_on_two_ports_gets_a_port_suffix() {
+        let path = temp_models(json!([
+            {"id": "qwen3", "name": "别的程序的", "url": "http://127.0.0.1:8081/v1/chat/completions"}
+        ]));
+        let (id, state) = upsert_local(&path, 18080, "qwen3", "qwen3").unwrap();
+        assert_eq!(state, "ours");
+        assert_eq!(id, "qwen3@18080", "id 撞了要加端口后缀，不能吞掉另一条");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn remove_local_only_drops_ours_and_keeps_available_models_in_sync() {
+        let path = temp_models(json!({
+            "models": [
+                {"id": "qwen3", "name": "本地 · qwen3", "url": "http://127.0.0.1:8081/v1/chat/completions", "wbCheckinOwner": "local-ai"},
+                {"id": "custom", "url": "https://api.example.com/v1/chat/completions"}
+            ],
+            "availableModels": ["qwen3", "custom"]
+        }));
+        assert_eq!(local_state_in(&path, 8081, "qwen3"), "ours");
+        assert_eq!(remove_local_in(&path, 8081), 1);
+        let left: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(left["models"].as_array().unwrap().len(), 1);
+        assert_eq!(left["availableModels"], json!(["custom"]));
+        assert_eq!(local_state_in(&path, 8081, "qwen3"), "off");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

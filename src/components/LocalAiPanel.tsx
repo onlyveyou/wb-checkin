@@ -117,6 +117,8 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
   const [detect, setDetect] = useState<LocalAiDetect | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [saving, setSaving] = useState(false);
+  /// 正在往 WorkBuddy 写 / 移的端口，用来只让那一张卡片的按钮转圈。
+  const [injecting, setInjecting] = useState<number | null>(null);
   const [logFile, setLogFile] = useState<string | null>(null);
   const [logText, setLogText] = useState("");
   const [logError, setLogError] = useState<string | null>(null);
@@ -170,6 +172,15 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
     void runDetect();
   }, [enabled, active, runDetect]);
 
+  /// 探一次。写完之后要立刻刷，不然卡片上的状态要等下一轮轮询才变。
+  const pull = useCallback(async () => {
+    try {
+      setStatus(await api.localAiStatus());
+    } catch {
+      // 探活偶发失败不值得弹横幅，保留上一帧，下一轮自愈
+    }
+  }, []);
+
   // 状态轮询
   useEffect(() => {
     if (!enabled || !active) {
@@ -186,7 +197,7 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
           setStatus(next);
         }
       } catch {
-        // 探活偶发失败不值得弹横幅，保留上一帧，下一轮自愈
+        // 同上：保留上一帧
       }
     };
     void run();
@@ -196,6 +207,31 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
       window.clearInterval(timer);
     };
   }, [enabled, active]);
+
+  /// 一键写进 WorkBuddy。失败必须说出来 —— 后端没启动是最常见的失败原因。
+  const inject = async (service: LocalAiServiceStatus) => {
+    setInjecting(service.port);
+    try {
+      await api.localAiInject(service.port);
+      await pull();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setInjecting(null);
+    }
+  };
+
+  const uninject = async (service: LocalAiServiceStatus) => {
+    setInjecting(service.port);
+    try {
+      await api.localAiUninject(service.port);
+      await pull();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setInjecting(null);
+    }
+  };
 
   // 选定日志文件：优先沿用当前选择，否则默认挑文本后端的主日志
   useEffect(() => {
@@ -332,7 +368,8 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
       <div className="panel ai-intro">
         <div className="ai-intro-title">本地 AI 监控未启用</div>
         <div className="ai-intro-hint">
-          启用后可查看本机 llama.cpp 推理后端、ComfyUI 与按需网关的实时状态、CPU / GPU 温度和运行日志。
+          启用后可查看本机 llama.cpp 推理后端、ComfyUI 与按需网关的实时状态、CPU / GPU 温度和运行日志；
+           llama.cpp 这类 OpenAI 兼容后端还能一键配置到 WorkBuddy 的模型列表里。
           这个功能是为部署了本地 AI 的机器准备的：在没有部署的电脑上保持关闭即可，
           关闭状态下后端不做任何探测。
         </div>
@@ -389,6 +426,37 @@ export default function LocalAiPanel({ config, active, onConfig, onError }: Prop
               </div>
               <div className="ai-card-desc">
                 {service.kind === "comfyui" ? comfyLine(service) : service.model ?? service.desc}
+              </div>
+              {/* 只有 OpenAI 兼容且活着的后端才给这个动作：其余情况写进去也是死链 */}
+              <div className="ai-card-actions">
+                {service.inject === "ours" ? (
+                  <>
+                    <span className="pill ok">已在 WorkBuddy</span>
+                    <button
+                      className="btn sm"
+                      disabled={injecting !== null}
+                      onClick={() => void uninject(service)}
+                    >
+                      {injecting === service.port && <span className="spin" />}
+                      移除
+                    </button>
+                  </>
+                ) : service.inject === "present" ? (
+                  <span className="pill" title="WorkBuddy 列表里已有同 id 同端口的条目，是你自己写的">
+                    已在 WorkBuddy（手写条目）
+                  </span>
+                ) : service.inject === "off" ? (
+                  <button
+                    className="btn sm"
+                    disabled={injecting !== null}
+                    onClick={() => void inject(service)}
+                  >
+                    {injecting === service.port && <span className="spin" />}
+                    配置到 WorkBuddy
+                  </button>
+                ) : service.inject === "offline" ? (
+                  <span className="pill">启动后可一键配置</span>
+                ) : null}
               </div>
             </div>
           );

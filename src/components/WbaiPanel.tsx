@@ -250,14 +250,14 @@ export default function WbaiPanel({
         <div>
           <div className="ferry-title">
             <span className={`dot ${running ? "ok" : loggedIn ? "warn" : "plain"}`} />
-            {running ? "国际版服务运行中" : loggedIn ? "已登录，服务未启动" : "未登录国际版账号"}
+            {running ? "workbuddyAI 服务运行中" : loggedIn ? "已登录，服务未启动" : "未登录账号"}
           </div>
           <div className="ferry-sub">
             {running
               ? `${status?.endpoint ?? ""} · ${status?.account ?? "未知账号"}`
               : loggedIn
                 ? "启动后只监听 127.0.0.1；不启动时不占用任何端口"
-                : "登录后即可把国际版的模型接进国内版，国内账户与积分都不受影响"}
+                : "登录后即可把 workbuddyAI 的模型接进国内版，国内账户与积分都不受影响"}
             {catalog
               ? ` · 共 ${catalog.total} 个模型 · ${catalog.free} 个免费 · 已选 ${catalog.selected}`
               : null}
@@ -297,7 +297,7 @@ export default function WbaiPanel({
       )}
 
       <div className="section-head">
-        <h2>国际版账号</h2>
+        <h2>账号</h2>
         {accounts.length > 1 && (
           <span className="sub">已登录 {accounts.length} 个 · 切换只影响之后的请求</span>
         )}
@@ -364,8 +364,8 @@ export default function WbaiPanel({
               {login
                 ? `登录页已在系统浏览器打开，完成后会自动加入列表并切过去。剩余 ${login.expiresIn} 秒。`
                 : accounts.length > 0
-                  ? "再登一个国际版账号，登完自动切换，随时可以切回来。多个账号互不影响，也不会把官方客户端挤下线。"
-                  : "点右侧按钮会在浏览器打开国际版登录页。这一步只需要你的账号密码，不需要任何客户端里的文件。"}
+                  ? "再登一个账号，登完自动切换，随时可以切回来。多个账号互不影响，也不会把官方客户端挤下线。"
+                  : "点右侧按钮会在浏览器打开 workbuddyAI 登录页。这一步只需要你的账号密码，不需要任何客户端里的文件。"}
             </div>
             {!login && accounts.length === 0 && (
               <div className="path">登录态只存在本机，权限 0600；可以同时保存多个账号。</div>
@@ -378,7 +378,7 @@ export default function WbaiPanel({
           ) : (
             <button className="btn sm primary" disabled={busy !== null} onClick={startLogin}>
               {busy === "login" && <span className="spin" />}
-              {accounts.length > 0 ? "添加账号" : "登录国际版"}
+              {accounts.length > 0 ? "添加账号" : "登录账号"}
             </button>
           )}
         </div>
@@ -526,8 +526,8 @@ export default function WbaiPanel({
           <div>
             <div className="row-label">模型目录来源</div>
             <div className="row-hint">
-              读的是国际版客户端自己缓存的产品配置（含积分倍率与能力位），不联网、不解密。
-              官方上下架模型或你换套餐，打开一次国际版客户端再点「刷新目录」就会跟着变。
+              读的是 workbuddyAI 客户端自己缓存的产品配置（含积分倍率与能力位），不联网、不解密。
+              官方上下架模型或你换套餐，打开一次 workbuddyAI 客户端再点「刷新目录」就会跟着变。
             </div>
             <div className="path">{catalog?.catalogDir ?? "—"}</div>
           </div>

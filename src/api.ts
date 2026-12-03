@@ -198,6 +198,20 @@ export const localAiTail = (file: string, lines = 150) =>
 export const setLocalAiConfig = (enabled: boolean, logDir: string, smctempPath: string) =>
   invoke<AppConfig>("set_local_ai_config", { enabled, logDir, smctempPath });
 
+/**
+ * 把本地 llama.cpp 后端一键写进 WorkBuddy 的模型列表。
+ * 只对 OpenAI 兼容且当前在跑的后端有效；后端没起会直接报错，不写死链。
+ */
+export const localAiInject = (port: number) =>
+  invoke<{ ok: boolean; port: number; id: string; state: string; name: string }>(
+    "local_ai_inject",
+    { port },
+  );
+
+/** 摘掉本程序写进去的那条（用户手写的同款条目不在此列）。 */
+export const localAiUninject = (port: number) =>
+  invoke<{ ok: boolean; port: number; removed: number }>("local_ai_uninject", { port });
+
 // 菜单栏面板：窗口显隐一律走后端，前端不直接持有窗口句柄（也就不需要窗口权限）。
 
 export const popoverHide = () => invoke<void>("popover_hide");

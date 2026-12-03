@@ -576,7 +576,7 @@ export default function FreeHubPanel({
         <div className="row">
           <div>
             <div className="row-label">
-              写入 WorkBuddy
+              写入 WorkBuddy{" "}
               <span className="ferry-sub">这套渠道的总开关</span>
             </div>
             <div className="row-hint">

@@ -4,6 +4,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>WB 签到 · 多账号管理</title>
+    <script>
+      // 首帧前定外观：放到 bundle 里执行会先闪一帧浅色底。
+      // 与 src/theme.ts 同口径：auto 问系统，light/dark 直接生效。
+      (function () {
+        try {
+          var m = localStorage.getItem("wb.theme.mode") || "auto";
+          var dark =
+            m === "dark" ||
+            (m === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var root = document.documentElement;
+          root.dataset.theme = dark ? "dark" : "light";
+          root.style.colorScheme = dark ? "dark" : "light";
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

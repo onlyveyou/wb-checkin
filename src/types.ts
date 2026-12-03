@@ -349,6 +349,17 @@ export interface LocalAiServiceStatus {
   tcpOnly: boolean;
   state: LocalAiState;
   model: string | null;
+  /** 上游原始模型 id（`mlx-community/Qwen3-1.7B-4bit` 这种），写进 WorkBuddy 用这个。 */
+  modelId?: string | null;
+  /**
+   * 能不能一键配置到 WorkBuddy，以及现在是什么状态：
+   * - `off` 可配置但还没写
+   * - `ours` 本程序写进去的，可以移除
+   * - `present` 列表里已经有同 id 同端口的条目，但是用户手写的 —— 能用，不给移除
+   * - `offline` 后端没在跑，先启动再配
+   * - `unsupported` 不是 OpenAI 兼容后端（ComfyUI / 按需网关）
+   */
+  inject?: "off" | "ours" | "present" | "offline" | "unsupported";
   tasks: LocalAiTask[];
   /** ComfyUI 的版本 / 设备 / 队列。llama 服务为 null。 */
   meta?: LocalAiServiceMeta | null;

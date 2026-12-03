@@ -289,10 +289,10 @@ export default function PopoverApp() {
       </section>
 
       <section className="pop-block">
-        <div className="pop-block-head">本地 AI</div>
+        <div className="pop-block-head">本地 AI 监控</div>
         {!aiOn ? (
           <div className="pop-empty">
-            监控未启用。这台机器不需要就保持关闭；要开在主窗口「本地 AI」页里开。
+            监控未启用。这台机器不需要就保持关闭；要开在主窗口「本地 AI 监控」页里开。
           </div>
         ) : (
           <>
@@ -332,7 +332,7 @@ export default function PopoverApp() {
             </ul>
             {services.length > POP_SVC_MAX && (
               <div className="pop-meta">
-                还有 {services.length - POP_SVC_MAX} 个服务，在主窗口「本地 AI」页查看
+                还有 {services.length - POP_SVC_MAX} 个服务，在主窗口「本地 AI 监控」页查看
               </div>
             )}
             {ai && ai.tasks.length > 0 && (
