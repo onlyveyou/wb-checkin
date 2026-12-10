@@ -72,6 +72,9 @@
 
   /* 兼容旧 --surface-sunken 之外的自定义色 */
   --danger-soft-legacy: rgba(255, 59, 48, 0.12);
+
+  /* 主内容宽度：窗口再宽也只到这里。页头与内容共用，标题才会和卡片左边缘对齐 */
+  --page-max: 1180px;
 }
 
 /* ---------- 令牌：深色 ---------- */
@@ -369,6 +372,29 @@ body,
   color: var(--accent);
 }
 
+/* 侧栏通道状态点：实心绿 = 启用中，空心灰环 = 未启用。
+   用状态色变量取深浅两档，不写死绿色；未启用画空心，
+   免得一排实心灰点看着像「坏了」。 */
+.nav-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.nav-dot.on {
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--ok-soft);
+}
+
+/* Any 单渠道今日自检失败：与「已启用」的绿点区分开 */
+.nav-dot.danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
+}
+
 /* 外观切换：macOS 分段控件 */
 .appearance {
   margin: 0 2px 8px;
@@ -440,7 +466,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 0 24px;
+  padding: 0 max(24px, calc((100% - var(--page-max)) / 2 + 24px));
   background: var(--header-bg);
   backdrop-filter: saturate(180%) blur(24px);
   -webkit-backdrop-filter: saturate(180%) blur(24px);
@@ -476,7 +502,7 @@ body,
   min-height: 0;
   overflow-y: auto;
   width: 100%;
-  max-width: 900px;
+  max-width: var(--page-max);
   margin: 0 auto;
   padding: 20px 24px 64px;
 }
@@ -675,6 +701,14 @@ body,
   color: var(--danger);
 }
 
+/* 已进入「确认删除」这一步：红底白字，和常态的灰字形成明显对比，
+   否则两段式确认的第二下点下去用户没有「真的会删」的预期。 */
+.btn.ghost.danger.armed {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
 .btn.danger {
   color: var(--danger);
 }
@@ -856,6 +890,41 @@ body,
   border-color: transparent;
   color: #ffffff;
   font-weight: 560;
+}
+
+/* 账号单选：同一时间只启用一个，用点选而不是开关（开关暗示可以全关） */
+.acct-radio {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+  transition: border-color 0.15s;
+}
+
+.acct-radio:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.acct-radio[data-on="true"] {
+  border-color: var(--accent);
+}
+
+.acct-radio[data-on="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 2.5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.acct-radio:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .pill.ok .dot,

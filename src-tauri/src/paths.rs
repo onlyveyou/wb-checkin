@@ -343,15 +343,6 @@ fn default_menubar_items() -> Vec<String> {
     vec!["net".to_string(), "disk".to_string()]
 }
 
-/// 自定义模型（免费渠道网关）默认**不**向 WorkBuddy 注入。
-///
-/// 口径：没有显式打开就不往 WorkBuddy 里写模型。总开关打开时才有条目，
-/// 关掉（默认）时一律摘干净 —— 网关照常跑，面板里的渠道/key/测速都还能用，
-/// 只是模型列表里看不到这套渠道。
-fn default_freehub_inject() -> bool {
-    false
-}
-
 /// 新建会话前默认切到的免费模型。
 ///
 /// `hy3` 是客户端里标「限时免费」的那档（0.00x）。`hy4` 只在夜间免费，白天照常计费，
@@ -403,13 +394,6 @@ pub struct AppConfig {
     /// 客户端程序路径（Windows 上是 exe，macOS 上是 .app）。留空 = 自动探测。
     #[serde(default)]
     pub client_app_path: String,
-    /// 自定义模型（免费渠道网关 :8901）是否把模型写进 WorkBuddy 的 `models.json`。
-    ///
-    /// **关掉不等于停网关**：网关照常跑，面板里的渠道、key、测速都还能用，
-    /// 只是不往 WorkBuddy 的模型列表里放条目。关掉时已有的条目会立刻摘掉，
-    /// 巡查（`models.rs`）也会把它当成「没开启」处理，防止别处又写回来。
-    #[serde(default = "default_freehub_inject")]
-    pub freehub_inject: bool,
 }
 
 impl AppConfig {
@@ -426,7 +410,6 @@ impl AppConfig {
             free_model: self.free_model.trim().to_string(),
             client_auth_file: self.client_auth_file.trim().to_string(),
             client_app_path: self.client_app_path.trim().to_string(),
-            freehub_inject: self.freehub_inject,
         }
     }
 }
@@ -443,7 +426,6 @@ impl Default for AppConfig {
             free_model: default_free_model(),
             client_auth_file: String::new(),
             client_app_path: String::new(),
-            freehub_inject: default_freehub_inject(),
         }
     }
 }
@@ -567,9 +549,6 @@ mod tests {
         assert!(!parsed.local_ai.enabled);
         assert_eq!(parsed.local_ai.services.len(), 4);
         assert_eq!((parsed.backup_hour, parsed.backup_minute), (9, 30));
-        // 自定义模型的总开关同理：旧配置里没有这个字段，默认必须是「关」——
-        // 沿用「没打开就不配置」的口径，要用的人在面板里显式打开。
-        assert!(!parsed.freehub_inject, "旧配置升级后自定义模型默认不注入");
     }
 
     #[test]

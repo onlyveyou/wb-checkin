@@ -2724,10 +2724,25 @@ body {
   margin-left: 8px;
 }
 
+/* 动作组：按钮按自身宽度排，放不下就整块换行 —— 绝不把「放侧栏」压成竖排。
+   唯一可压缩的是填 key 的那个输入框。 */
 .fh-actions {
-  flex-wrap: nowrap;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  max-width: 340px;
+  max-width: 420px;
+  row-gap: 8px;
+}
+
+.fh-actions > .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.fh-actions > .fh-input {
+  flex: 1 1 120px;
+  width: auto;
+  min-width: 110px;
 }
 
 .fh-input {

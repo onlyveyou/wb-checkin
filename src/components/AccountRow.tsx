@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Account, CreditItem } from "../types";
 
 interface Props {
@@ -51,6 +51,36 @@ export default function AccountRow({
   onSwitch,
 }: Props) {
   const [expanded, setExpanded] = useState(false);
+
+  // 删除要走两段确认：这个外壳（wry/WKWebView）没有实现 window.confirm 的原生面板，
+  // 调用它只会拿到 false —— 于是「点了删除什么都没发生」。改成行内二次确认，
+  // 十五秒不操作自动收回：短于这个数，看清红按钮再动手就已经过期了。
+  const [armDelete, setArmDelete] = useState(false);
+  const disarmRef = useRef<number | null>(null);
+
+  const clearDisarm = () => {
+    if (disarmRef.current !== null) {
+      window.clearTimeout(disarmRef.current);
+      disarmRef.current = null;
+    }
+  };
+
+  useEffect(() => clearDisarm, []);
+
+  const handleDelete = () => {
+    if (!armDelete) {
+      setArmDelete(true);
+      clearDisarm();
+      disarmRef.current = window.setTimeout(() => {
+        disarmRef.current = null;
+        setArmDelete(false);
+      }, 15000);
+      return;
+    }
+    clearDisarm();
+    setArmDelete(false);
+    onDelete();
+  };
 
   const name = account.nickname || account.email || account.uid || "未命名账号";
 
@@ -171,8 +201,13 @@ export default function AccountRow({
           <button className="btn sm" onClick={onSwitch} disabled={disabled || switching}>
             {switching ? "切换中" : "切换"}
           </button>
-          <button className="btn sm ghost danger" onClick={onDelete} disabled={disabled}>
-            删除
+          <button
+            className={`btn sm ghost danger${armDelete ? " armed" : ""}`}
+            onClick={handleDelete}
+            disabled={disabled}
+            title={armDelete ? "再点一次即删除，本地保存的凭证会一并移除" : "删除这个账号"}
+          >
+            {armDelete ? "确认删除" : "删除"}
           </button>
         </div>
       </div>

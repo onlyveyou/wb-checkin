@@ -15,6 +15,7 @@ import type { ThemeMode } from "../theme";
  *   OrcaTerm → 终端窗口
  *   豆包 → 对话泡
  *   Antigravity → 上升箭头（反重力）
+ *   Loomy → 四角星（讯飞星火额度）
  */
 
 type IconName =
@@ -25,7 +26,8 @@ type IconName =
   | "freehub"
   | "orcaterm"
   | "doubao"
-  | "antigravity";
+  | "antigravity"
+  | "loomy";
 
 const PATHS: Record<IconName, React.ReactNode> = {
   // 人形 + 对勾：账号签到
@@ -89,6 +91,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M12 4.4v11" />
       <path d="m7.9 11.4 4.1-4.2 4.1 4.2" />
       <path d="M4.8 19.4h14.4" />
+    </>
+  ),
+  // 四角星：Loomy（讯飞星火额度）
+  loomy: (
+    <>
+      <path d="M12 3.4 13.9 9.3 19.8 11.2 13.9 13.1 12 19 10.1 13.1 4.2 11.2 10.1 9.3Z" />
     </>
   ),
 };

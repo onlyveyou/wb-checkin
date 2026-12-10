@@ -262,7 +262,11 @@ function loggedIn() {
 const SESSION_TTL = 12 * 3600 * 1000;
 const SESSION_MAX = 24;
 
-function pickConversation(key, count) {
+function pickConversation(key, count, reuse) {
+  // 默认不复用服务端会话，理由见 gateway.mjs 里的 DOUBAO_REUSE。
+  // key 是「首条 user 消息」的哈希，天然会被两段开场白相同的对话撞上；
+  // 一旦撞上，豆包就把两段完全无关的对话当同一条聊，表现是答非所问、且越聊越偏。
+  if (!reuse) return '';
   if (!key) return '';
   let rec;
   try { rec = (readCfg().doubao?.sessions || {})[key]; } catch { return ''; }
@@ -477,20 +481,50 @@ async function doLogin() {
     }
     const cfg = readCfg();
     cfg.providers = cfg.providers || {};
+    cfg.doubao = cfg.doubao || {};
+    // 多账号：按 cookie 指纹判断是「同一个号重新登录」还是「新号」。
+    // 新号追加到 accounts，已有号就地更新 cookie/指纹（sessionid 会轮换）。
+    const fingerprint = pairs.join('; ');
+    const accounts = Array.isArray(cfg.doubao.accounts) ? cfg.doubao.accounts : (cfg.doubao.accounts = []);
+    const stableKey = (cookieText) => {
+      const sid = cookieValue(cookieText, 'sessionid');
+      return sid ? sid.slice(0, 12) : '';
+    };
+    const key = stableKey(fingerprint);
+    let account = accounts.find((a) => stableKey(a.cookie) === key) || null;
+    const isNew = !account;
+    if (!account) {
+      account = {
+        id: 'db_' + Math.random().toString(16).slice(2, 8),
+        label: `豆包账号 ${accounts.length + 1}`,
+        cookie: '', device_id: '', web_id: '', fp: '',
+        addedAt: Math.floor(Date.now() / 1000),
+        dead: false,
+      };
+      accounts.push(account);
+    }
+    account.cookie = fingerprint;
+    account.device_id = fpInfo.device_id;
+    account.web_id = fpInfo.web_id;
+    account.fp = fpInfo.fp || pick('s_v_web_id');
+    account.dead = false;
+    if (!cfg.doubao.activeId) cfg.doubao.activeId = account.id;
+    // providers.doubao 只是启用账号的镜像；新登录的号默认接管启用位（用户刚登完就是要用它）
+    cfg.doubao.activeId = account.id;
+    const active = accounts.find((a) => a.id === cfg.doubao.activeId) || account;
     cfg.providers.doubao = {
       ...(cfg.providers.doubao || {}),
       kind: 'doubao',
       allowNoKey: true,
       apiKey: '',
       endpoint: 'https://www.doubao.com/chat/completion',
-      cookie: pairs.join('; '),
-      device_id: fpInfo.device_id,
-      web_id: fpInfo.web_id,
-      fp: fpInfo.fp || pick('s_v_web_id'),
-      note: `豆包网页额度 · 登录于 ${new Date().toISOString().slice(0, 16)}`,
+      cookie: active.cookie,
+      device_id: active.device_id,
+      web_id: active.web_id,
+      fp: active.fp,
+      note: `豆包 · ${active.label || '已登录'}`,
       timeoutMs: 180000,
     };
-    cfg.doubao = cfg.doubao || {};
     cfg.doubao.models = cfg.doubao.models || ['doubao', 'doubao-turbo'];
     cfg.doubao.autoCheckin = cfg.doubao.autoCheckin !== false;
     writeCfgSafe(cfg);
@@ -500,7 +534,7 @@ async function doLogin() {
       req.on('error', () => {});
       req.end();
     } catch {}
-    setLoginStatus('success', { at: Date.now() });
+    setLoginStatus('success', { at: Date.now(), accountId: account.id, isNew });
     return cfg.providers.doubao;
   } finally {
     cleanup();
@@ -661,7 +695,10 @@ function payloadFor(text, model, conversationId = '') {
       regen_query_id: [], edit_query_id: [], regen_instruction: '', no_replace_for_regen: false,
       message_from: 0, shared_app_name: '', shared_app_id: '',
       sse_recv_event_options: { support_chunk_delta: true },
-      support_lazy_fetch_stream: true,
+      // 之前是 true，但「懒加载」意味着正文会被拆到 /chat/async/chunk_stream 的独立子流里，
+      // 需要再发一次请求按 fetch_key 去取。我们没实现那段（Agent2API 有 doubao_turn 专门处理），
+      // 开着它一旦上游真走懒加载，主流里就只剩状态帧 —— 表现正是「豆包没回答」。
+      support_lazy_fetch_stream: false,
       is_ai_playground: false, is_old_user: true,
       general_task_param: plainTaskParam,
       recovery_option: { is_recovery: false, req_create_time_sec: Math.floor(now / 1000), append_sse_event_scene: 0 },
@@ -715,9 +752,24 @@ const EVAL_CHAT = `async ([payloadJson, model]) => {
   const qs = Object.keys(q).sort().map(k => k + '=' + encodeURIComponent(q[k])).join('&');
   const headers = { 'Content-Type': 'application/json', 'agw-js-conv': 'str' };
   if (csrf) headers['x-tt-passport-csrf-token'] = decodeURIComponent(csrf);
+  // 90 秒没有任何新字节就自己收尾：豆包卡住时连接会一直挂着，之前只能等 CDP 的 180 秒超时
+  const IDLE_MS = 90000;
+  let idleTimer = null;
   try {
+    // 豆包遇到它不认的 payload 时不会断流：先回 event: STREAM_ERROR，然后把连接挂着不动。
+    // 以前只解析 data: 行、忽略 event: 行，于是这里一路空转到 CDP 的 180 秒超时，
+    // 客户端看到的是「豆包没反应」。现在认帧 + 加读流空闲上限，错就立刻说清原因。
+    const ctl = new AbortController();
+    let received = 0;
+    const bump = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        ctl.abort(new Error('豆包 ' + Math.round(IDLE_MS / 1000) + ' 秒没有新数据（已收到 ' + received + ' 字节）'));
+      }, IDLE_MS);
+    };
+    bump();
     const res = await fetch('/chat/completion?' + qs, {
-      method: 'POST', headers, body: JSON.stringify(p), credentials: 'include',
+      method: 'POST', headers, body: JSON.stringify(p), credentials: 'include', signal: ctl.signal,
     });
     if (!res.ok) return JSON.stringify({ error: 'HTTP ' + res.status, body: (await res.text()).slice(0, 500) });
     const reader = res.body.getReader();
@@ -775,23 +827,59 @@ const EVAL_CHAT = `async ([payloadJson, model]) => {
       if (cid) conv = cid;
     };
     let raw = '';
+    let curEvent = '';
+    // 服务端收到后会先在 SSE_ACK 里回执本轮的 local_message_id（Agent2API 的 receipt.rs 同款判断）。
+    // 没有回执 = 这句话根本没被当成一次提问，必须明确报出来，而不是回一段空文本让上层猜。
+    const localId = (p.messages && p.messages[0] && p.messages[0].local_message_id) || '';
+    let acked = false;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      received += value.length;
+      bump();
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\\n');
       buffer = lines.pop();
       for (const line of lines) {
         const t = line.trim();
-        if (!t.startsWith('data:')) continue;
+        if (t.startsWith('event:')) { curEvent = t.slice(6).trim(); continue; }
+        if (!t.startsWith('data:')) {
+          // 空行 = 一个 SSE 帧结束，事件类型不跨帧
+          if (!t) curEvent = '';
+          continue;
+        }
         const s = t.slice(5).trim();
-        if (!s || s === '{}') continue;
+        // STREAM_ERROR 的 data 可能就是个 {}，所以判定要放在空帧过滤之前
+        if (curEvent === 'STREAM_ERROR' || curEvent === 'error') {
+          throw new Error('豆包流返回 STREAM_ERROR' + (s && s !== '{}' ? '：' + s.slice(0, 200) : '：请求被上游拒绝（多为 payload 字段不兼容或页面版本过旧）'));
+        }
+        if (!s || s === '{}') { curEvent = ''; continue; }
         raw += s + '\\n';
-        try { take(JSON.parse(s)); } catch (e) { if (String(e.message).startsWith('code=')) throw new Error(e.message); }
+        let obj = null;
+        try { obj = JSON.parse(s); } catch (e) {}
+        if (curEvent === 'SSE_ACK' && obj) {
+          const meta = obj.ack_client_meta || {};
+          const back = meta.local_message_id ? String(meta.local_message_id) : '';
+          if (back && localId && back !== localId) {
+            throw new Error('豆包回执对不上：发出 ' + localId + '，回来 ' + back + '（多半是页面里另有一路请求在抢同一个会话）');
+          }
+          if (back) acked = true;
+          if (meta.conversation_id) conv = String(meta.conversation_id);
+        }
+        try { take(obj); } catch (e) { if (String(e.message).startsWith('code=')) throw new Error(e.message); }
+        curEvent = '';
       }
     }
-    return JSON.stringify({ answer: answer || (thinking ? thinking : ''), thinking, conversation_id: conv, model, types: [...types], raw: raw.slice(-2000) });
+    if (idleTimer) clearTimeout(idleTimer);
+    if (!acked && !answer && !thinking) {
+      throw new Error('豆包没有返回任何正文（'
+        + (received ? '收到 ' + received + ' 字节，但全是状态帧、没有内容块' : '上游一个字节都没回')
+        + '）：多半是页面登录态失效、账号被要求人机验证，或 payload 被上游静默拒绝。'
+        + '打开 www.doubao.com 用同一账号发一句话就能确认；能聊则点「重新登录」刷新会话');
+    }
+    return JSON.stringify({ answer: answer || (thinking ? thinking : ''), thinking, conversation_id: conv, model, types: [...types], acked, raw: raw.slice(-2000) });
   } catch (e) {
+    if (idleTimer) clearTimeout(idleTimer);
     return JSON.stringify({ error: e.message });
   }
 }`;
@@ -806,7 +894,8 @@ export async function doubaoChat(text, model = 'doubao', ctx = {}) {
   const key = String(ctx?.key || '');
   const count = Number(ctx?.count);
   const full = String(ctx?.fullText || '').trim();
-  let convId = pickConversation(key, count);
+  const reuse = ctx?.reuse === true;
+  let convId = pickConversation(key, count, reuse);
   // 复用同一条豆包对话时只发本轮增量：上文豆包自己存着，重发全量会被判成
   // 「用户重复查询，此前已完成答复」。新开对话才需要全量（含工具协议）。
   let out = await runOnce(convId ? text : (full || text), model, convId);
@@ -821,14 +910,42 @@ export async function doubaoChat(text, model = 'doubao', ctx = {}) {
   if (!out.answer && !out.thinking) {
     console.error('[doubao] 空回答：块类型=' + JSON.stringify(out.types || []) + ' raw=' + String(out.raw || '').slice(-400));
   }
-  if (out.conversation_id) saveConversation(key, out.conversation_id, count);
+  if (reuse && out.conversation_id) saveConversation(key, out.conversation_id, count);
   return out;
+}
+
+/**
+ * 页面可能被带离豆包（实测：标签页被关掉后停在 chrome://newtab/，Chrome 的
+ * 「恢复上次会话」也会），而 EVAL_CHAT 用的是相对路径 /chat/completion ——
+ * 在别的页面上一律抛 "Failed to fetch"，看起来像网络故障，实际是页面不在站点上。
+ * ensureBrowser 只测调试端口通不通，看不出「端口活着、页面跑了」，所以在这里兜一道。
+ */
+async function ensurePage(cdp) {
+  const onDoubao = (u) => /^https?:\/\/(www\.)?doubao\.com\//.test(String(u || ''));
+  const r = await cdp.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }).catch(() => null);
+  const href = String(r?.result?.value || '');
+  if (onDoubao(href)) return;
+  console.error(`[doubao] 页面已离开豆包（${href || '未知'}），导航回去`);
+  await cdp.send('Page.enable').catch(() => {});
+  await cdp.send('Page.navigate', { url: LOGIN_URL }).catch(() => {});
+  // 等站点 JS 起来并把 fetch hook 装上（判据与首次启动一致）
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((done) => setTimeout(done, 500));
+    const st = await cdp.send('Runtime.evaluate', {
+      expression: `({url:location.href, hooked:!String(window.fetch).includes('native code')})`,
+      returnByValue: true,
+    }).catch(() => null);
+    const v = st?.result?.value;
+    if (v && onDoubao(v.url) && v.hooked) return;
+  }
+  throw new Error(`豆包页面已被带离（${href || '未知'}），自动导航回豆包失败：请到「豆包」面板点「重新登录」`);
 }
 
 /** 跑一次上游调用（= 某条豆包对话里的一问）。 */
 async function runOnce(text, model, convId) {
   const cdp = await CDP.attach(`http://127.0.0.1:${CHAT_PORT}`);
   try {
+    await ensurePage(cdp);
     await cdp.send('Network.enable').catch(() => {});
     await injectCookies(cdp);
     // Runtime.evaluate 没有 args 参数，参数要以字面量拼进表达式并把函数真正调用一次，
@@ -1064,18 +1181,29 @@ function checkinError(code, msg) {
   return `签到失败：code=${code} ${msg || ''}`;
 }
 
-export async function doubaoCheckin(force = false) {
+export async function doubaoCheckin(force = false, accountId = '') {
   const cfg = readCfg();
-  const p = cfg.providers?.doubao || {};
+  const state = cfg.doubao || (cfg.doubao = {});
+  // 多账号：accounts[] 里每号一份 cookie + 设备指纹；不指定就签启用中的那个。
+  // 签到态按账号分开记在 state.checkins[accountId]（旧版单账号的 state.checkin 不再写）。
+  const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+  const account = accountId
+    ? accounts.find((a) => a.id === accountId)
+    : (accounts.find((a) => a.id === state.activeId) || null);
+  const p = account
+    ? { cookie: account.cookie, fp: account.fp, web_id: account.web_id, device_id: account.device_id }
+    : (cfg.providers?.doubao || {});
+  const key = account?.id || 'default';
   const cookie = p.cookie || '';
   if (!cookieValue(cookie, 'sessionid')) throw new Error('豆包未登录，无法签到');
   const today = beijingDate();
-  const state = cfg.doubao || (cfg.doubao = {});
-  if (!force && state.checkin?.date === today) {
-    if (state.checkin.result === 'blocked') {
-      return { ok: false, blocked: true, message: state.checkin.message || checkinError(710010702, '') };
+  state.checkins = state.checkins || {};
+  const prev = state.checkins[key];
+  if (!force && prev?.date === today) {
+    if (prev.result === 'blocked') {
+      return { ok: false, blocked: true, message: prev.message || checkinError(710010702, ''), accountId: key };
     }
-    return { ok: true, already: true, message: '今天已签到' };
+    return { ok: true, already: true, message: '今天已签到', accountId: key };
   }
 
   const extra = {};
@@ -1087,9 +1215,9 @@ export async function doubaoCheckin(force = false) {
   const tasks = detail.data?.tasks || [];
   const sign = tasks.find((t) => t.task_kind === 'daily_signin' || t.campaign_code === 'daily_signin');
   if (sign && sign.daily_checkin?.checked_in_today) {
-    state.checkin = { date: today, result: 'already', message: '今天已签到', at: Date.now() };
+    state.checkins[key] = { date: today, result: 'already', message: '今天已签到', at: Date.now() };
     writeCfgSafe(cfg);
-    return { ok: true, already: true, message: '今天已签到', days: sign.daily_checkin.continuous_days || 0 };
+    return { ok: true, already: true, message: '今天已签到', days: sign.daily_checkin.continuous_days || 0, accountId: key };
   }
   if (!sign && !force) throw new Error('当前账号的活动里没有「每日签到」这一项（企业 / 飞书 / 团队号不参与）');
 
@@ -1101,30 +1229,32 @@ export async function doubaoCheckin(force = false) {
   if (claim.code && claim.code !== 0) {
     // 服务端拒绝：记下来，当天不再反复重试（每小时重试只会刷日志）
     if (claim.code === 710010702 || claim.code === 710010202) {
-      state.checkin = { date: today, result: 'blocked', code: claim.code, message: checkinError(claim.code, claim.msg), at: Date.now() };
+      state.checkins[key] = { date: today, result: 'blocked', code: claim.code, message: checkinError(claim.code, claim.msg), at: Date.now() };
       writeCfgSafe(cfg);
-      return { ok: false, blocked: true, message: state.checkin.message };
+      return { ok: false, blocked: true, message: state.checkins[key].message, accountId: key };
     }
     throw new Error(checkinError(claim.code, claim.msg));
   }
   if (claim.data?.checked_in !== true) {
-    state.checkin = {
+    state.checkins[key] = {
       date: today, result: 'blocked', code: claim.code,
       message: `豆包返回了成功码但没有真的签上（${JSON.stringify(claim.data || {})}），当天不再重试`,
       at: Date.now(),
     };
     writeCfgSafe(cfg);
-    return { ok: false, blocked: true, message: state.checkin.message };
+    return { ok: false, blocked: true, message: state.checkins[key].message, accountId: key };
   }
   const already = claim.data?.idempotent === true;
   const reward = claim.data?.reward?.reward_amount || claim.data?.reward_amount || 200;
-  state.checkin = { date: today, result: already ? 'already' : 'ok', message: already ? '今天已签到（服务端幂等）' : `签到成功，+${reward} 额度`, at: Date.now() };
+  state.checkins[key] = { date: today, result: already ? 'already' : 'ok', message: already ? '今天已签到（服务端幂等）' : `签到成功，+${reward} 额度`, amount: reward, at: Date.now() };
   writeCfgSafe(cfg);
   return {
     ok: true,
     already,
     message: already ? '今天已签到（服务端幂等）' : `签到成功，+${reward} 额度`,
     days: claim.data?.continuous_days || 0,
+    amount: reward,
+    accountId: key,
   };
 }
 
@@ -1135,8 +1265,19 @@ export function startAutoCheckin() {
     try {
       const cfg = readCfg();
       if (cfg.doubao?.autoCheckin === false) return;
-      if (!cookieValue(cfg.providers?.doubao?.cookie || '', 'sessionid')) return;
-      await doubaoCheckin(false);
+      // 多账号：每个号都要签，不能只签启用中的那个（否则切号就走空）
+      const accounts = Array.isArray(cfg.doubao?.accounts) ? cfg.doubao.accounts : [];
+      const targets = accounts.length
+        ? accounts.map((a) => a.id)
+        : (cookieValue(cfg.providers?.doubao?.cookie || '', 'sessionid') ? [''] : []);
+      for (const id of targets) {
+        try {
+          const r = await doubaoCheckin(false, id);
+          if (r?.ok && !r.already) console.log(`[doubao] checkin ok ${id}: ${r.message}`);
+        } catch (e) {
+          console.error(`[doubao] auto checkin failed ${id}:`, e.message);
+        }
+      }
     } catch (e) { console.error('[doubao] auto checkin failed:', e.message); }
   };
   setTimeout(run, 15000); // 启动后 15 秒试一次

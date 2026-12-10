@@ -14,6 +14,7 @@ export const CHANNEL_META: Record<string, { label: string; tab: string }> = {
   doubao: { label: "豆包", tab: "doubao" },
   orcaterm: { label: "OrcaTerm", tab: "orcaterm" },
   antigravity: { label: "Antigravity", tab: "antigravity" },
+  loomy: { label: "Loomy", tab: "loomy" },
 };
 
 export function channelLabel(channel: string): string {

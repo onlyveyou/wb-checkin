@@ -51,10 +51,23 @@ function uptime(sec?: number): string {
 export default function FreeHubPanel({
   active,
   onError,
+  focusProvider,
+  onBack,
+  pinned,
+  onTogglePin,
 }: {
   active: boolean;
   onError: (text: string) => void;
+  /** 侧栏单平台入口：非空时直接落在该平台的配置页 */
+  focusProvider?: string | null;
+  /** 从单平台入口返回 Any 列表时通知外层切标签 */
+  onBack?: () => void;
+  /** 用户手动放出来到侧栏的渠道名 */
+  pinned?: string[];
+  /** 切换某个渠道在侧栏的显示 */
+  onTogglePin?: (name: string) => void;
 }) {
+  const isPinned = (name: string) => (pinned ?? []).includes(name);
   const [state, setState] = useState<FreeHubState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -67,6 +80,49 @@ export default function FreeHubPanel({
   const [diag, setDiag] = useState<FreeHubDiagnostics | null>(null);
   const [showDiag, setShowDiag] = useState(false);
   const [check, setCheck] = useState<FreeHubSelfcheck | null>(null);
+  const [dailyBusy, setDailyBusy] = useState(false);
+
+  /** Any 渠道的每日自检结果（state 已带出，这里只按渠道名取用） */
+  const daily = state?.dailyCheck ?? null;
+  const dailyOf = (name: string) =>
+    daily?.items?.find((item) => item.key === name) ?? null;
+
+  /**
+   * 侧栏「单独放出来」的入口：从别处点进来时直接落在该渠道的配置页，
+   * 处理逻辑与工具面板一致（同一份 FreeHubPanel 配置视图）。
+   */
+  useEffect(() => {
+    if (!focusProvider || !active) return;
+    const target = (state?.providers ?? []).find((p) => p.name === focusProvider);
+    if (target) enterConfig(target);
+    // enterConfig 每次渲染都是新函数，只认 focusProvider / state 变化，避免反复重置 draft
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, focusProvider, state?.providers]);
+
+  /** 从单平台入口点「返回列表」：回 Any 的总列表页 */
+  function backToList() {
+    setSelected(null);
+    onBack?.();
+  }
+
+  /** 手动重跑每日自检（force=true），当天缓存会被覆盖 */
+  async function runDaily() {
+    setDailyBusy(true);
+    setNotice(null);
+    try {
+      const result = await api.freehubDailyCheck(true);
+      setNotice(
+        result.offline
+          ? result.message || "网关没有在运行"
+          : `每日自检完成：${result.passed ?? 0}/${result.total ?? 0} 家可用`,
+      );
+      await refresh();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setDailyBusy(false);
+    }
+  }
 
   const refresh = useCallback(async () => {
     try {
@@ -97,9 +153,8 @@ export default function FreeHubPanel({
   }, [active, refresh]);
 
   const offline = state?.offline === true;
-  // 网关广播的 injectAll 是本机配置里的总开关。state 还没回来时按「关」渲染，
-  // 与后端默认值一致（默认不往 WorkBuddy 写），避免开关在加载瞬间闪一下「开」。
-  const injectAll = state?.injectAll === true;
+  /** Any 的注入开关：网关没给（旧版配置）时按「开」显示，避免一进来就是关的假象 */
+  const anyOn = state?.inject?.any?.enabled !== false;
   const providers = useMemo(() => state?.providers ?? [], [state]);
   const missing = providers.filter((p) => !p.keyPresent && !p.allowNoKey).length;
   const ready = providers.filter((p) => p.keyPresent && !p.disabled).length;
@@ -127,14 +182,22 @@ export default function FreeHubPanel({
     }
   }
 
-  /** 总开关：关掉时后端会当场把条目摘掉，这里把它的原话显示出来（摘了几条）。 */
-  async function toggleInjectAll() {
-    const next = !injectAll;
-    setBusy("inject-all");
+  /**
+   * Any 自己的开关：只决定「免费池合成的那个入口」写不写进 WorkBuddy。
+   * 与四个平台各自的开关完全独立 —— 关掉这里，OrcaTerm / 豆包 / Antigravity / Loomy
+   * 已经写进去的条目一条都不动（1.2.6 之前的总开关正是因为会连坐才被摘掉）。
+   */
+  async function doToggleAny() {
+    setBusy("any");
     setNotice(null);
     try {
-      const result = await api.freehubSetInjectAll(next);
-      setNotice(result.message);
+      const next = anyOn !== true;
+      const cur = state?.inject?.any;
+      await api.freehubSetInject("any", {
+        enabled: next,
+        inject: cur?.inject?.length ? cur.inject : ["auto"],
+      });
+      setNotice(await api.freehubInjectModels());
       await refresh();
     } catch (error) {
       onError(String(error));
@@ -292,7 +355,7 @@ export default function FreeHubPanel({
   const head = current ? (
     <div className="ferry-head">
       <div className="fh-pagehead">
-        <button className="fh-back" onClick={() => setSelected(null)} title="返回渠道列表">
+        <button className="fh-back" onClick={backToList} title="返回渠道列表">
           ←
         </button>
         <div>
@@ -305,11 +368,37 @@ export default function FreeHubPanel({
               <span className="pill ok">队列 {current.inTier.active}</span>
             ) : null}
             {!current.keyPresent && !current.allowNoKey && <span className="pill warn">缺 key</span>}
+            {(() => {
+              const d = dailyOf(current.name);
+              if (!d) return null;
+              return d.status === "ok" ? (
+                <span className="pill ok" title={`每日自检通过 · ${seconds(d.ms)}`}>
+                  今日可用
+                </span>
+              ) : d.status === "failed" ? (
+                <span className="pill danger" title={d.message || "每日自检失败"}>
+                  今日不可用
+                </span>
+              ) : (
+                <span className="pill" title={d.message || "未测"}>
+                  未测
+                </span>
+              );
+            })()}
           </div>
           <div className="ferry-sub">{current.quota || current.note || "—"}</div>
         </div>
       </div>
       <div className="ferry-actions">
+        {onTogglePin && (current.keyPresent || current.allowNoKey || isPinned(current.name)) && (
+          <button
+            className={`btn sm${isPinned(current.name) ? " primary" : ""}`}
+            title={isPinned(current.name) ? "从左侧栏收起这家" : "放到左侧栏，点一下就能直达这家"}
+            onClick={() => onTogglePin(current.name)}
+          >
+            {isPinned(current.name) ? "已放出" : "放侧栏"}
+          </button>
+        )}
         <button
           className="btn sm"
           disabled={busy !== null || (!current.keyPresent && !current.allowNoKey)}
@@ -323,8 +412,8 @@ export default function FreeHubPanel({
             申请 key ↗
           </button>
         )}
-        <button className="btn sm" onClick={() => setSelected(null)}>
-          返回列表
+        <button className="btn sm" onClick={backToList}>
+          {onBack ? "返回 Any" : "返回列表"}
         </button>
       </div>
     </div>
@@ -373,6 +462,15 @@ export default function FreeHubPanel({
         )}
         <button className={`btn sm${showDiag ? " primary" : ""}`} onClick={() => void toggleDiag()}>
           诊断
+        </button>
+        <button
+          className="btn sm"
+          disabled={busy !== null || dailyBusy}
+          title="对 Any 里所有已配置渠道各发一次请求，重测今天的可用性"
+          onClick={() => void runDaily()}
+        >
+          {dailyBusy && <span className="spin" />}
+          每日自检
         </button>
         <button className="btn sm" disabled={busy !== null} onClick={() => void refresh()}>
           刷新
@@ -483,7 +581,7 @@ export default function FreeHubPanel({
                 <label>代理（留空为直连）</label>
                 <input
                   className="fh-mono"
-                  placeholder="http://127.0.0.1:10808"
+                  placeholder="auto（跟随系统代理）或 http://127.0.0.1:10808"
                   value={draft.proxy}
                   onChange={(event) => setDraft({ ...draft, proxy: event.target.value })}
                 />
@@ -569,31 +667,17 @@ export default function FreeHubPanel({
     <>
       {head}
       {notice && <div className="banner">{notice}</div>}
-
-      {/* 总开关放在列表页最上方：它管的是这一整页的渠道，不属于某一家。
-          网关离线时也给出来 —— 服务没跑时更要能关掉，否则残留条目清不掉。 */}
-      <div className="panel settings" style={{ marginBottom: 12 }}>
-        <div className="row">
-          <div>
-            <div className="row-label">
-              写入 WorkBuddy{" "}
-              <span className="ferry-sub">这套渠道的总开关</span>
-            </div>
-            <div className="row-hint">
-              {injectAll
-                ? "开启时，填了 key 的渠道与豆包 / OrcaTerm / Antigravity 的注入会写进 WorkBuddy 的模型列表。关掉后条目立刻摘除，网关本身照常运行。"
-                : "已关闭：这套渠道的模型不会出现在 WorkBuddy 里。各平台开关与模型勾选都保留着，重新打开时原样写回，不用重新配。"}
-            </div>
-          </div>
-          <button
-            className="switch"
-            data-on={injectAll}
-            aria-label={injectAll ? "关闭 Any 注入" : "开启 Any 注入"}
-            disabled={busy !== null}
-            onClick={() => void toggleInjectAll()}
-          />
+      {onTogglePin && !offline && providers.length > 0 && (
+        <div className="row-hint" style={{ margin: "2px 4px 8px" }}>
+          想让哪家出现在左侧栏，就点它那行的「放侧栏」，再点一下收回；只有填好 key（或允许匿名）的渠道才能放，默认一家都不放。
         </div>
-      </div>
+      )}
+      {daily?.ok && !offline && (
+        <div className="row-hint" style={{ margin: "2px 4px 8px" }}>
+          今日可用性：{daily.passed ?? 0}/{daily.total ?? 0} 家通过
+          {daily.passed !== daily.total && " · 红色标记的渠道今天不可用，点进去看原因"}
+        </div>
+      )}
 
       {offline ? (
         <div className="panel settings">
@@ -619,6 +703,28 @@ export default function FreeHubPanel({
         </div>
       ) : (
         <>
+          <div className="panel settings">
+            <div className="row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="row-label" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span>Any 模型</span>
+                  {anyOn ? <span className="pill on">已写入</span> : <span className="pill">未写入</span>}
+                </div>
+                <div className="row-hint">
+                  只管这一组：免费池合成的那一个 <code>Any · 自动轮换</code>。
+                  关掉只从 WorkBuddy 摘掉它，OrcaTerm / 豆包 / Antigravity / Loomy 的条目一条都不动。
+                </div>
+              </div>
+              <button
+                className="switch"
+                data-on={anyOn}
+                aria-label="切换 Any 模型是否写进 WorkBuddy"
+                disabled={busy === "any"}
+                onClick={() => void doToggleAny()}
+              />
+            </div>
+          </div>
+
           {showDiag && diag && (
             <div className="panel settings">
               <div className="fh-block">
@@ -807,6 +913,23 @@ export default function FreeHubPanel({
                       ) : p.inTier.active > 0 ? (
                         <span className="pill ok">队列 {p.inTier.active}</span>
                       ) : null}
+                      {(() => {
+                        const d = dailyOf(p.name);
+                        if (!d) return null;
+                        if (d.status === "ok")
+                          return (
+                            <span className="pill ok" title={`今日可用 · ${seconds(d.ms)}`}>
+                              今日可用
+                            </span>
+                          );
+                        if (d.status === "failed")
+                          return (
+                            <span className="pill danger" title={d.message || "今日不可用"}>
+                              今日不可用
+                            </span>
+                          );
+                        return null;
+                      })()}
                     </div>
                     <div className="row-hint">
                       {p.quota || p.note || "—"}
@@ -841,6 +964,16 @@ export default function FreeHubPanel({
                         </button>
                       </>
                     )}
+                    {p.keyPresent || p.allowNoKey || isPinned(p.name) ? (
+                      <button
+                        className={`btn sm${isPinned(p.name) ? " primary" : ""}`}
+                        disabled={busy !== null}
+                        title={isPinned(p.name) ? "从左侧栏收起这家" : "放到左侧栏，点一下就能直达这家配置"}
+                        onClick={() => onTogglePin?.(p.name)}
+                      >
+                        {isPinned(p.name) ? "已放出" : "放侧栏"}
+                      </button>
+                    ) : null}
                     <button
                       className="btn sm"
                       disabled={busy !== null || needsKey}
@@ -905,7 +1038,7 @@ export default function FreeHubPanel({
                   <div className="field">
                     <label>代理（可选）</label>
                     <input
-                      placeholder="http://127.0.0.1:10808"
+                      placeholder="auto（跟随系统代理）或 http://127.0.0.1:10808"
                       value={form.proxy}
                       onChange={(event) => setForm({ ...form, proxy: event.target.value })}
                     />

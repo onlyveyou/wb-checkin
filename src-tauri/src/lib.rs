@@ -12,6 +12,7 @@ mod axdrive;
 #[path = "axdrive_windows.rs"]
 mod axdrive;
 mod antigravity;
+mod loomy;
 // 内置网关配置的增量合并：升级时把模板新增的免费渠道/模型补进用户配置。
 mod config_merge;
 mod credits;
@@ -1100,6 +1101,12 @@ async fn freehub_selfcheck() -> Value {
     freehub::selfcheck().await
 }
 
+/// Any 里所有已配置渠道的每日可用性自检（当天缓存，force=true 强制重测）。
+#[tauri::command]
+async fn freehub_daily_check(force: Option<bool>) -> Value {
+    freehub::daily_check(force.unwrap_or(false)).await
+}
+
 #[tauri::command]
 async fn freehub_start(app: tauri::AppHandle) -> Result<Value, String> {
     let resource_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
@@ -1166,6 +1173,17 @@ async fn orcaterm_login(app: tauri::AppHandle) -> Result<Value, String> {
 #[tauri::command]
 async fn orcaterm_login_status() -> Value {
     orcaterm::login_status().await
+}
+
+/// 多账号：切换启用中的 OrcaTerm 账号（其余账号凭据与模型勾选都不动）。
+#[tauri::command]
+async fn orcaterm_set_active(id: String) -> Result<Value, String> {
+    orcaterm::set_active(id).await
+}
+
+#[tauri::command]
+async fn orcaterm_remove_account(id: String) -> Result<Value, String> {
+    orcaterm::remove_account(id).await
 }
 
 #[tauri::command]
@@ -1264,6 +1282,70 @@ async fn antigravity_test(model: Option<String>) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Loomy（讯飞桌面 AI 助理）：网页登录（浏览器收短信）+ 多账号，模型额度直连 OpenAI 兼容网关
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn loomy_state() -> Value {
+    loomy::state().await
+}
+
+#[tauri::command]
+async fn loomy_login() -> Result<Value, String> {
+    loomy::login_start().await
+}
+
+#[tauri::command]
+async fn loomy_login_status() -> Value {
+    loomy::login_status().await
+}
+
+#[tauri::command]
+async fn loomy_set_active(id: String) -> Result<Value, String> {
+    loomy::set_active(id).await
+}
+
+#[tauri::command]
+async fn loomy_remove(id: String) -> Result<Value, String> {
+    loomy::remove(id).await
+}
+
+#[tauri::command]
+async fn loomy_quota(force: Option<bool>) -> Result<Value, String> {
+    loomy::quota(force).await
+}
+
+#[tauri::command]
+async fn loomy_points() -> Result<Value, String> {
+    loomy::points().await
+}
+
+#[tauri::command]
+async fn loomy_checkin() -> Result<Value, String> {
+    loomy::checkin().await
+}
+
+#[tauri::command]
+async fn loomy_set_auto_checkin(enabled: bool) -> Result<Value, String> {
+    loomy::set_auto_checkin(enabled).await
+}
+
+#[tauri::command]
+async fn loomy_save(models: Value) -> Result<Value, String> {
+    loomy::save(models).await
+}
+
+#[tauri::command]
+async fn loomy_logout() -> Result<Value, String> {
+    loomy::logout().await
+}
+
+#[tauri::command]
+async fn loomy_test(model: Option<String>) -> Result<Value, String> {
+    loomy::test(model).await
+}
+
+// ---------------------------------------------------------------------------
 // 注入开关：决定哪些模型出现在 WorkBuddy 的模型列表里
 // ---------------------------------------------------------------------------
 
@@ -1293,12 +1375,6 @@ async fn errors_recent(limit: Option<usize>) -> Value {
     items.sort_by_key(|item| std::cmp::Reverse(item["ts"].as_u64().unwrap_or(0)));
     items.truncate(limit);
     serde_json::json!({ "errors": items })
-}
-
-/// 自定义模型的总开关：关掉就把这套渠道的条目从 WorkBuddy 摘掉，打开再写回。
-#[tauri::command]
-async fn freehub_set_inject_all(enabled: bool) -> Result<Value, String> {
-    freehub::set_inject_all(enabled)
 }
 
 #[tauri::command]
@@ -1911,11 +1987,14 @@ pub fn run() {
             freehub_start,
             freehub_diagnostics,
             freehub_selfcheck,
+            freehub_daily_check,
             freehub_open,
             orcaterm_inject_models,
             orcaterm_state,
             orcaterm_login,
             orcaterm_login_status,
+            orcaterm_set_active,
+            orcaterm_remove_account,
             orcaterm_save,
             orcaterm_test,
             orcaterm_start,
@@ -1933,10 +2012,21 @@ pub fn run() {
             antigravity_quota,
             antigravity_save,
             antigravity_test,
+            loomy_state,
+            loomy_login,
+            loomy_login_status,
+            loomy_set_active,
+            loomy_remove,
+            loomy_quota,
+            loomy_points,
+            loomy_checkin,
+            loomy_set_auto_checkin,
+            loomy_save,
+            loomy_logout,
+            loomy_test,
             freehub_inject_models,
             freehub_inject_state,
             freehub_set_inject,
-            freehub_set_inject_all,
             errors_recent,
             ferry_import,
             ferry_selection,

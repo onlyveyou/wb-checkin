@@ -12,7 +12,26 @@ use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// 网关正在解包 / 注册 / 重启。
+///
+/// 换一台电脑首发时，`ensure_installed` 要拷 100MB 的 node 和十几份脚本，慢机器上
+/// 十几秒才轮到 `launchctl bootstrap`；升级时脚本一改就得 kickstart，中间也有一两秒
+/// 端口是空的。这两段时间面板一定连不上 —— 这是「正在装」，不是「坏了」。
+/// `bootstrap_on_launch` 会用这个标记把窗口框出来，读接口据此决定等多久。
+static GATEWAY_STARTING: AtomicBool = AtomicBool::new(false);
+
+pub fn gateway_starting() -> bool {
+    GATEWAY_STARTING.load(Ordering::SeqCst)
+}
+
+/// 网关端口是否已能建连。同步实现：调用方是 app 启动的后台线程，不该为了探测引入 async。
+fn gateway_listening() -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], PORT));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
 
 /// OrcaTerm 模型显示名：只给「单独注入」的模型用，键是网关里的真实 ID。
 const ORCATERM_LABELS: &[(&str, &str)] = &[
@@ -39,6 +58,10 @@ const PROVIDERS: &[(&str, &str)] = &[
     ("orcaterm", "OrcaTerm"),
     ("doubao", "Doubao"),
     ("antigravity", "Antigravity"),
+    ("loomy", "Loomy"),
+    // 「Any」是免费池那十几家自填 key 的渠道，合成一个入口（auto）。
+    // 它有自己的开关，只决定这一个入口写不写，跟上面四个平台互不影响。
+    ("any", "Any"),
 ];
 
 const PORT: u16 = 8901;
@@ -50,7 +73,8 @@ const BUNDLE_DIR: &str = "gateway-bundle";
 /// `node` / `node-x64` / `node.exe` 是运行时二进制，不参与脚本的逐字节同步，
 /// 由各自平台的分支单独处理（见 `install_node` 与 Windows 的 node.exe 段）。
 const BUNDLE_FILES: &[&str] = &[
-    "gateway.mjs", "admin.html", "orcaterm_auth.mjs", "doubao_bridge.mjs", "antigravity.mjs",
+    "gateway.mjs", "admin.html", "orcaterm_auth.mjs", "doubao_bridge.mjs", "antigravity.mjs", "loomy.mjs",
+    "loomy-login.html", "loomy-verify.html",
     "run.sh", "node", "node-x64", "README.md",
 ];
 
@@ -569,6 +593,7 @@ fn launchctl_bootstrap() -> Result<(), String> {
 
 /// app 启动钩子调用：首次解包 + 注册常驻服务。失败只写日志，不阻断签到主流程。
 pub fn bootstrap_on_launch(resource_dir: &Path) {
+    GATEWAY_STARTING.store(true, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     {
         match ensure_installed(resource_dir) {
@@ -616,6 +641,21 @@ pub fn bootstrap_on_launch(resource_dir: &Path) {
     {
         let _ = resource_dir;
     }
+    // 等网关真能建连再撤掉「启动中」标记。面板拿这个标记决定等多久，撤早了它就
+    // 回到「1 秒内连不上就判 offline」的短预算，首装那十几秒照样弹红字。
+    if !gateway_listening() {
+        for _ in 0..66 {
+            if gateway_listening() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    let awake = gateway_listening();
+    GATEWAY_STARTING.store(false, Ordering::SeqCst);
+    if !awake {
+        eprintln!("[freehub] 网关 20 秒内仍未监听 {PORT}，看 ~/.wb-checkin-gateway/gateway.log");
+    }
     // 装了 app 就该能在 WorkBuddy 里选到模型：自动把条目写进 ~/.workbuddy/models.json
     match inject_workbuddy_models() {
         Ok(message) => eprintln!("[freehub] workbuddy models: {message}"),
@@ -642,6 +682,9 @@ fn provider_meta(provider: &str) -> (&'static str, u64, &'static str) {
     match provider {
         "orcaterm" => ("OrcaTerm", 1_000_000, "OrcaTerm"),
         "doubao" => ("豆包", 128_000, "Doubao"),
+        "loomy" => ("Loomy", 1_048_576, "Loomy"),
+        // Any 一个入口代表整组免费池，上下文按里面最大的一档给
+        "any" => ("Any", 1_000_000, "Any"),
         _ => ("Antigravity", 1_000_000, "Antigravity"),
     }
 }
@@ -687,6 +730,10 @@ fn entry_name(provider: &str, model: &str, cfg: &Value) -> String {
                     .find(|(id, _)| *id == model)
                     .map(|(_, name)| (*name).to_string())
             }),
+        "loomy" => cfg
+            .pointer(&format!("/loomy/labels/{}", model.replace('~', "~0").replace('/', "~1")))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
         _ => cfg
             .pointer(&format!("/antigravity/labels/{}", model.replace('~', "~0").replace('/', "~1")))
             .and_then(Value::as_str)
@@ -700,9 +747,16 @@ fn entry_name(provider: &str, model: &str, cfg: &Value) -> String {
 
 fn model_entry(provider: &str, model: &str, name: &str) -> Value {
     let (_, max_input, vendor) = provider_meta(provider);
+    // Any 的入口就叫 auto（网关的「按分组挑一个能用的上游」），不加前缀 ——
+    // 这样它跟老版本写进去的那条 auto 是同一条，不会在列表里出现两个 auto。
+    let id = if provider == "any" {
+        model.to_string()
+    } else {
+        format!("{provider}/{model}")
+    };
     json!({
         "apiKey": "local",
-        "id": format!("{provider}/{model}"),
+        "id": id,
         "name": name,
         "maxInputTokens": max_input,
         "maxOutputTokens": 8096,
@@ -781,7 +835,7 @@ fn cred_fp(value: &str) -> String {
 /// 取渠道当前凭据，顺序与网关 `credOf()` 一致。
 fn provider_credential(cfg: &Value, provider: &str) -> String {
     let node = cfg.pointer(&format!("/providers/{provider}")).cloned().unwrap_or(Value::Null);
-    for key in ["cookie", "refresh_token", "apiKey"] {
+    for key in ["cookie", "refresh_token", "session", "apiKey"] {
         if let Some(text) = node.get(key).and_then(Value::as_str) {
             if !text.is_empty() {
                 return text.to_string();
@@ -871,43 +925,24 @@ fn write_inject_status(result: &Result<String, String>, path: &Path, count: usiz
     }
 }
 
-/// 把三个平台的模型写进 WorkBuddy 的 models.json（每次都覆盖旧配置）：
+/// 把各平台的模型写进 WorkBuddy 的 models.json（每次都覆盖旧配置）：
 /// - 先删掉本应用写入过的全部条目（含已下线 / 已关闭平台的旧 ID），再写当前这一套；
 /// - 平台开关关闭 → 该平台一个条目都不写（等于从 WorkBuddy 里清掉）；
 /// - 平台下的模型勾选决定写哪些，默认只有「自动轮换」一个；
 /// - 其余渠道的模型条目一个不动；每次真正改动前都备份原文件。
 pub fn inject_workbuddy_models() -> Result<String, String> {
-    // 总开关关闭时先按 url 把这条端口上的条目整套摘掉；打开时先把上次存下的贴回去。
-    //
-    // 下面 inner 的清理是按 provider 前缀 / vendor 匹配的，只覆盖 orcaterm / doubao /
-    // antigravity 三个网页平台；自填 key 的那十几家渠道写进去的条目 id 就是上游模型名
-    // （`auto`、`gemini/...`），没有前缀可认，只有 url 里的 :8901 能判定归属。
-    // 所以这两个方向都得走 models 模块：关的时候存一份再删，开的时候原样贴回 ——
-    // 否则关一次开关，那十几条就再也造不出来了。
-    let master_off = !crate::paths::load_config().freehub_inject;
-    let stash = crate::models::stash_path();
-    let restored = if master_off {
-        0
-    } else {
-        crate::models::restore_stash(&stash)
-    };
-    let pruned = if master_off {
-        crate::models::detach_port(PORT)
-    } else {
-        Vec::new()
-    };
+    // 迁移：以前有一层「自定义模型总开关」，关掉时会把指向 :8901 的条目整套暂存到
+    // models-stash.json。那层已经拿掉了（每个平台只认自己的开关），也就再没有
+    // 「重新打开总开关」这个动作 —— 暂存必须在这里贴回去，否则自填 key 那十几条
+    // 模型永远回不来。贴回后 stash 文件即删，重复调用没有副作用。
+    let restored = crate::models::restore_stash(&crate::models::stash_path());
     match inject_workbuddy_models_inner() {
         Ok((message, path, count)) => {
-            let mut message = message;
-            if !pruned.is_empty() {
-                message = format!(
-                    "{message}；已摘掉 {} 条指向 :{PORT} 的条目（重新打开时原样恢复）",
-                    pruned.len()
-                );
-            }
-            if restored > 0 {
-                message = format!("{message}；已贴回 {restored} 条上次关掉时暂存的条目");
-            }
+            let message = if restored > 0 {
+                format!("{message}；已贴回 {restored} 条当初被总开关摘掉的条目")
+            } else {
+                message
+            };
             write_inject_status(&Ok(message.clone()), &path, count);
             Ok(message)
         }
@@ -918,34 +953,10 @@ pub fn inject_workbuddy_models() -> Result<String, String> {
     }
 }
 
-/// 这一轮要写哪些平台。总开关关闭时返回空清单：清理那一步照做（把旧条目摘掉），
-/// 写入这一段一条都不执行。
-///
-/// 单独抽出来是为了能直接测「关掉 = 一个都不写」，而不是靠读真实 models.json 去推断。
-fn inject_targets(global: bool) -> &'static [(&'static str, &'static str)] {
-    if global {
-        PROVIDERS
-    } else {
-        &[]
-    }
-}
-
-/// 自定义模型的总开关：**这套渠道要不要写进 WorkBuddy**。
-///
-/// 与平台级 `enabled`（`inject_plan` 里的那个）是两层：那是「这个平台写不写」，
-/// 这是「这套渠道整体写不写」。关总开关不动各平台的状态与勾选 —— 重新打开时
-/// 原样写回去，不需要重新配一遍。
-///
-/// 关掉不等于停网关：8901 照常跑，面板里的渠道、key、测速都还能用。
-pub fn set_inject_all(enabled: bool) -> Result<Value, String> {
-    let mut config = crate::paths::load_config();
-    if config.freehub_inject != enabled {
-        config.freehub_inject = enabled;
-        crate::paths::save_config(&config)?;
-    }
-    // 立即落一次，不等巡查：关掉时这条会当场把条目摘掉，打开时当场写回。
-    let message = inject_workbuddy_models()?;
-    Ok(json!({ "ok": true, "enabled": enabled, "message": message }))
+/// 这一轮要写哪些平台：全部。写不写由各平台自己的开关决定，
+/// 不再有一个"总开关"挡在前面 —— 那层隐藏前置会让面板上开着开关的平台其实没生效。
+fn inject_targets() -> &'static [(&'static str, &'static str)] {
+    PROVIDERS
 }
 
 fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
@@ -961,9 +972,15 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
     for model in models.drain(..) {
         let id = model.get("id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         let vendor = model.get("vendor").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-        let owned = PROVIDERS.iter().any(|(p, v)| {
-            id.starts_with(&format!("{p}/")) || vendor == p.to_ascii_lowercase() || vendor == v.to_ascii_lowercase()
-        });
+        // Any 的条目没有平台前缀（id 就是 auto），只认「指向本机网关」的那条 ——
+        // 别人的同名模型、别的渠道写的 auto 一律不动。
+        let url = model.get("url").and_then(Value::as_str).unwrap_or("");
+        let any_owned = (id == "auto" || id == "any/auto")
+            && url.contains(&format!("127.0.0.1:{PORT}"));
+        let owned = any_owned
+            || PROVIDERS.iter().any(|(p, v)| {
+                id.starts_with(&format!("{p}/")) || vendor == p.to_ascii_lowercase() || vendor == v.to_ascii_lowercase()
+            });
         if !owned {
             kept.push(model);
         }
@@ -976,18 +993,40 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
     let failed_channels = auth_failed_channels();
     let mut written: Vec<(&str, usize)> = Vec::new();
     let mut disabled: Vec<String> = Vec::new();
-    // 总开关：关掉时这套渠道一条都不写。上面的清理已经把本应用写入的条目全摘了，
-    // 这里只需要把结果落盘。平台级 enabled 与勾选原样保留，重新打开时直接恢复。
-    let global = crate::paths::load_config().freehub_inject;
-    if !global {
-        disabled.push("全部渠道（总开关已关闭）".to_string());
-    }
-    let providers: &[(&str, &str)] = inject_targets(global);
+    // 每个平台各写各的：写不写只由它自己的开关决定，没有跨平台的前置条件。
+    let providers: &[(&str, &str)] = inject_targets();
     for (provider, _) in providers {
         let (enabled, list) = inject_plan(&cfg, provider);
         if !enabled {
             disabled.push(provider_meta(provider).0.to_string());
             continue;
+        }
+        // Any 一个入口代表整组免费池：一家可用渠道都没有时写进去也是必 401，先不写。
+        if *provider == "any" {
+            let ready = cfg
+                .get("providers")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter().any(|(name, node)| {
+                        // 四个平台由各自的开关管，不算进 Any 的可用性
+                        if PROVIDERS.iter().any(|(key, _)| key == name) {
+                            return false;
+                        }
+                        let off = node.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+                        let key = node
+                            .get("apiKey")
+                            .and_then(Value::as_str)
+                            .map(|text| !text.trim().is_empty())
+                            .unwrap_or(false)
+                            || node.get("allowNoKey").and_then(Value::as_bool).unwrap_or(false);
+                        !off && key
+                    })
+                })
+                .unwrap_or(false);
+            if !ready {
+                disabled.push("Any（没有可用渠道）".to_string());
+                continue;
+            }
         }
         // 上游拒过这份凭据（地区不开放 / cookie 过期）就先不写：凭据一换指纹对不上，
         // 下次注入会自动回来，这里不需要用户去清任何标记。
@@ -1009,6 +1048,18 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
                 continue;
             }
         }
+        // Loomy 同理：没 session 时写进去的条目必然 401
+        if *provider == "loomy" {
+            let logged = cfg
+                .pointer("/providers/loomy/session")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !logged {
+                disabled.push("Loomy（未登录）".to_string());
+                continue;
+            }
+        }
         let mut seen: Vec<String> = Vec::new();
         for model in list {
             if seen.iter().any(|m| m == &model) {
@@ -1024,8 +1075,8 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
     let text = file.serialize(&models)?;
     let summary = || {
         if written.is_empty() {
-            // 总开关关闭时这里是常态：没有渠道被写入，别输出一个空字符串。
-            return if global { "没有启用的渠道".to_string() } else { "0 个渠道（总开关已关闭）".to_string() };
+            // 每个平台开关都关着时是常态：没有渠道被写入，别输出一个空字符串。
+            return "没有启用的平台".to_string();
         }
         written
             .iter()
@@ -1042,11 +1093,7 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
     };
 
     if text == before {
-        let note = if !global {
-            "自定义模型总开关已关闭，WorkBuddy 里没有它的条目".to_string()
-        } else {
-            format!("WorkBuddy 配置已是最新（{}）{}", summary(), tail("；"))
-        };
+        let note = format!("WorkBuddy 配置已是最新（{}）{}", summary(), tail("；"));
         return Ok((note, path, models.len()));
     }
 
@@ -1173,6 +1220,14 @@ pub async fn diagnostics() -> Value {
             "error": state_value.pointer("/antigravity/error").and_then(Value::as_str).unwrap_or(""),
             "quota": state_value.pointer("/antigravity/quota").cloned().unwrap_or(Value::Null),
         },
+        "loomy": {
+            "session": non_empty("/providers/loomy/session"),
+            "phone": non_empty("/providers/loomy/phone"),
+            "loggedIn": state_value.pointer("/loomy/credential").cloned().unwrap_or(Value::Null),
+            "expired": state_value.pointer("/loomy/expired").and_then(Value::as_bool).unwrap_or(false),
+            "error": state_value.pointer("/loomy/error").and_then(Value::as_str).unwrap_or(""),
+            "quota": state_value.pointer("/loomy/quota").cloned().unwrap_or(Value::Null),
+        },
     });
 
     #[cfg(target_os = "macos")]
@@ -1250,6 +1305,36 @@ fn client(timeout: u64) -> Result<reqwest::Client, String> {
         .map_err(|error| format!("构建 HTTP 客户端失败：{error}"))
 }
 
+/// 网关被 kickstart 之后会有 1~2 秒端口是空的（launchd 只在进程退出时重读脚本，
+/// 所以脚本一变就得重启进程）；换一台电脑首发时更久 —— `ensure_installed` 要拷
+/// 100MB 的 node 加十几份脚本。面板打开的第一件事就是拉 /state，正好撞上这个窗口。
+///
+/// 只对「连不上」重试，把启动窗口吃掉；网关活着但回 4xx / 非 JSON 时不重试，
+/// 错误原样抛出去 —— 那是真的配置问题，重试只会把报错拖慢。
+fn state_budget_ms() -> u64 {
+    if gateway_starting() {
+        25_000
+    } else {
+        1_200
+    }
+}
+
+async fn fetch_state(budget_ms: u64) -> Result<Value, String> {
+    let started = std::time::Instant::now();
+    loop {
+        match call(reqwest::Method::GET, "/state", None, 8).await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let retryable = error.starts_with("网关无响应");
+                if !retryable || started.elapsed().as_millis() as u64 >= budget_ms {
+                    return Err(error);
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+    }
+}
+
 /// 只允许这几个管理路径，别的一律拒绝：这个函数是唯一的出站口。
 fn allowed(path: &str) -> bool {
     matches!(
@@ -1303,32 +1388,168 @@ async fn call(method: reqwest::Method, path: &str, body: Option<Value>, timeout:
     Ok(parsed)
 }
 
-/// 面板状态。网关不可达不是异常，是「没装/没起」这个正常状态。
-///
-/// `injectAll` 是本机配置里的总开关，不属于网关，所以在这里叠上去 ——
-/// 网关离线时面板也要能显示并操作它。
-pub async fn state() -> Value {
-    let inject_all = crate::paths::load_config().freehub_inject;
-    match call(reqwest::Method::GET, "/state", None, 8).await {
-        Ok(mut value) => {
-            if let Some(object) = value.as_object_mut() {
-                object.insert("injectAll".into(), json!(inject_all));
-            }
-            value
-        }
-        Err(message) => json!({
-            "ok": false,
-            "offline": true,
-            "message": message,
-            "injectAll": inject_all,
-        }),
+/// 每日自检缓存：只留当天 results，跨天自动作废。路径与 config.json 同目录，
+/// 不写进网关配置本身（那是渠道清单，混进探测结果会让 config 体量无意义地膨胀）。
+fn daily_check_path() -> PathBuf {
+    gateway_dir().join("daily-check.json")
+}
+
+fn local_day_key() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// 读缓存；跨天或格式不对一律当作「今天还没测」。返回的是带 `day` 的完整对象。
+fn read_daily_check() -> Value {
+    let empty = json!({ "ok": false, "day": local_day_key(), "items": [], "passed": 0, "total": 0 });
+    let text = match std::fs::read_to_string(daily_check_path()) {
+        Ok(text) => text,
+        Err(_) => return empty,
+    };
+    let cached: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return empty,
+    };
+    if cached.get("day").and_then(Value::as_str) != Some(local_day_key().as_str()) {
+        return empty;
     }
+    cached
+}
+
+/**
+ * Any 里所有已配置渠道的每日可用性自检。
+ *
+ * - 同一天重复调用直接返回缓存，不重复打上游（免费额度很贵，尤其按次计费的）。
+ * - `force = true` 才真发请求（用户点「重新自检」时用）。
+ * - 逐平台并发探测，每个平台只发一次最小对话；没配 key / 已停用的记 skipped。
+ */
+pub async fn daily_check(force: bool) -> Value {
+    let today = local_day_key();
+    if !force {
+        let cached = read_daily_check();
+        if cached.get("ok").and_then(Value::as_bool) == Some(true)
+            && cached.get("day").and_then(Value::as_str) == Some(today.as_str())
+        {
+            return cached;
+        }
+    }
+
+    let state = state_raw().await;
+    if state.get("offline").and_then(Value::as_bool).unwrap_or(false) {
+        return json!({ "ok": false, "offline": true, "day": today,
+            "message": "网关没有在运行", "items": [], "at": stamp_ms() });
+    }
+    let providers = state
+        .get("providers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    // 为每个已配置渠道起一个探测任务：用它的第一个模型打一次最小对话。
+    // 没 key 又不允许匿名、或已停用的，直接记 skipped，不发请求。
+    let tasks: Vec<_> = providers
+        .iter()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?.to_string();
+            let title = p
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&name)
+                .to_string();
+            let model = p
+                .get("models")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let disabled = p.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            let has_key = p.get("keyPresent").and_then(Value::as_bool).unwrap_or(false);
+            let no_key = p.get("allowNoKey").and_then(Value::as_bool).unwrap_or(false);
+            let skip = if disabled {
+                Some("已停用".to_string())
+            } else if !has_key && !no_key {
+                Some("缺 key：在 Any 里给这家填 API Key".to_string())
+            } else {
+                None
+            };
+            let name2 = name.clone();
+            let title2 = title.clone();
+            let model2 = model.clone();
+            Some(async move {
+                if let Some(reason) = skip {
+                    return json!({ "key": name2, "title": title2, "model": model2,
+                        "status": "skipped", "message": reason, "ms": 0 });
+                }
+                if model2.is_empty() {
+                    return json!({ "key": name2, "title": title2, "model": model2,
+                        "status": "skipped", "message": "这家没有配模型 ID", "ms": 0 });
+                }
+                match crate::freehub::test(&name2, Some(model2.clone())).await {
+                    Ok(result) => {
+                        let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                        let ms = result.get("ms").and_then(Value::as_u64).unwrap_or(0);
+                        if ok {
+                            json!({ "key": name2, "title": title2, "model": model2,
+                                "status": "ok", "ms": ms,
+                                "answer": result.get("content").and_then(Value::as_str).unwrap_or("") })
+                        } else {
+                            let message = result
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("试连失败");
+                            json!({ "key": name2, "title": title2, "model": model2,
+                                "status": "failed", "ms": ms, "message": message })
+                        }
+                    }
+                    Err(error) => json!({ "key": name2, "title": title2, "model": model2,
+                        "status": "failed", "ms": 0, "message": error }),
+                }
+            })
+        })
+        .collect();
+
+    let items: Vec<Value> = futures_util::future::join_all(tasks).await;
+    let passed = items
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("ok"))
+        .count();
+    let result = json!({ "ok": true, "day": today, "items": items,
+        "passed": passed, "total": items.len(), "at": stamp_ms() });
+
+    // 写缓存失败不该让整次自检失败：最坏情况是明天再测一次。
+    if let Ok(text) = serde_json::to_string_pretty(&result) {
+        let path = daily_check_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
+    }
+    result
+}
+
+/// 不带 dailyCheck 的原始 state：daily_check 内部用它拿渠道清单，避免递归。
+async fn state_raw() -> Value {
+    match fetch_state(state_budget_ms()).await {
+        Ok(value) => value,
+        Err(message) => json!({ "ok": false, "offline": true, "message": message }),
+    }
+}
+
+/// 面板状态。网关不可达不是异常，是「没装/没起」这个正常状态。
+pub async fn state() -> Value {
+    let mut value = state_raw().await;
+    // 每日可用性结果随 state 一起带出：侧栏状态点与 Any 列表共用同一份数据，
+    // 不必等用户点「自检」才知道哪家今天通、哪家挂了。
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("dailyCheck".into(), read_daily_check());
+    }
+    value
 }
 
 /// 三个平台的注入开关（enabled / rotate / inject），面板用来初始化勾选状态。
 /// 关掉网关时返回空对象，面板按默认值渲染。
 pub async fn inject_state() -> Value {
-    match call(reqwest::Method::GET, "/state", None, 8).await {
+    match fetch_state(state_budget_ms()).await {
         Ok(value) => value.get("inject").cloned().unwrap_or_else(|| json!({})),
         Err(_) => json!({}),
     }
@@ -1595,7 +1816,7 @@ pub async fn selfcheck() -> Value {
         None
     };
 
-    let (custom, orca, doubao, ag) = tokio::join!(
+    let (custom, orca, doubao, ag, lm) = tokio::join!(
         probe_channel(
             "custom",
             "自定义模型（13 家上游轮换）",
@@ -1624,9 +1845,16 @@ pub async fn selfcheck() -> Value {
             75,
             web_skip("antigravity", "未登录：在「Antigravity」标签点「Google 登录」")
         ),
+        probe_channel(
+            "loomy",
+            "Loomy",
+            "loomy/auto",
+            120,
+            web_skip("loomy", "未登录：在「Loomy」标签点「网页登录」")
+        ),
     );
 
-    let items = vec![custom, orca, doubao, ag];
+    let items = vec![custom, orca, doubao, ag, lm];
     let passed = items
         .iter()
         .filter(|item| item.get("status").and_then(Value::as_str) == Some("ok"))
@@ -1764,11 +1992,15 @@ mod merge_io_tests {
     }
 
     #[test]
-    fn master_switch_off_injects_nothing() {
-        // 总开关开着：三个平台都进候选
-        assert_eq!(inject_targets(true).len(), PROVIDERS.len());
-        // 关着：一个都不写。平台级 enabled 与勾选留在 config.json 里，
-        // 重新打开时 inject_plan 照旧把它们取出来。
-        assert!(inject_targets(false).is_empty(), "总开关关闭时不得写入任何平台");
+    fn every_platform_is_a_candidate() {
+        // 写入范围永远是全部平台；写不写由各自 inject_plan 的 enabled 决定，
+        // 没有跨平台的前置开关 —— 那层隐藏闸会让「已启用」的平台其实不生效。
+        assert_eq!(inject_targets().len(), PROVIDERS.len());
+        for provider in ["orcaterm", "doubao", "antigravity", "loomy"] {
+            assert!(
+                inject_targets().iter().any(|(key, _)| *key == provider),
+                "{provider} 必须在候选里"
+            );
+        }
     }
 }

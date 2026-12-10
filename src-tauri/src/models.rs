@@ -8,12 +8,12 @@
 //! - 应用异常退出（事件循环没跑到退出钩子）；
 //! - 旧版本留下的、现在已经没有代码认领的条目。
 //!
-//! 判据有两条：
+//! 判据只有一条：
 //!
-//! - 条目的 `url` 指向本应用的本地端点，而该端点当前没有服务在监听 —— 死链，删掉；
-//! - 渠道的总开关被用户关掉了（目前只有自定义模型 `8901` 有这个开关）。这种渠道
-//!   端口还在听，但用户明确表示「不要写进来」，所以同样要清 —— 否则面板上写着
-//!   「已关闭」、WorkBuddy 的模型列表里却还能选到，比留着死链更让人困惑。用户手写的模型、别的程序（`18900` 的 OFM 网关、`8800` 的
+//! - 条目的 `url` 指向本应用的本地端点，而该端点当前没有服务在监听 —— 死链，删掉。
+//!
+//! 是否该写进 WorkBuddy 由各平台自己的开关决定（`freehub.rs`），巡查这里不掺开关状态：
+//! 端口在听就留着。用户手写的模型、别的程序（`18900` 的 OFM 网关、`8800` 的
 //! 本机后端）都不指向下面这三个端口，天然不受影响。
 //!
 //! 端点归属（只有这三个是本应用的，别的一律不碰）：
@@ -145,24 +145,18 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     }
 }
 
-/// 关闭总开关时暂存的条目。文件本身留在 `~/.wb-checkin` 下，
-/// 关掉后马上又打开（或关闭状态下重启应用）都能原样贴回去。
+/// 旧版「自定义模型总开关」关掉时暂存的条目。文件本身留在 `~/.wb-checkin` 下，
+/// 总开关那一层已经拿掉，`freehub.rs` 注入时会把它原样贴回 models.json 并删掉本文件。
 pub fn stash_path() -> PathBuf {
     crate::paths::data_dir().join("models-stash.json")
 }
 
-/// 总开关关闭时用：把指向 `port` 的条目**先整套存起来**再摘掉。
+/// 把指向 `port` 的条目**先整套存起来**再摘掉（现在只有测试与旧版遗留路径在用）。
 ///
 /// 为什么不能直接 `prune_port`：这套渠道里有一部分条目不是本程序按 provider 前缀
 /// 写的 —— 自填 key 的渠道，id 就是上游模型名（`auto`、`gemini/...`）、vendor 是
-/// 上游厂商名，没有可识别的前缀。直接删掉，重新打开开关时 inject 只能重造三个
-/// 网页平台的条目，剩下十几条再也回不来，等于开关吃掉一次用户配置。
-///
-/// 所以关闭时留一份完整对象，打开时按原样贴回去（`restore_stash`）。
-pub fn detach_port(port: u16) -> Vec<String> {
-    detach_in(&models_path(), &stash_path(), port)
-}
-
+/// 上游厂商名，没有可识别的前缀。直接删掉就再也造不出来了。
+#[cfg(test)]
 fn detach_in(path: &Path, stash: &Path, port: u16) -> Vec<String> {
     // 暂存与摘除要在同一把锁里：中途被巡查插进来，会存一份与剩余内容不一致的快照。
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -190,7 +184,7 @@ fn detach_in(path: &Path, stash: &Path, port: u16) -> Vec<String> {
     prune_in(path, port)
 }
 
-/// 总开关重新打开时：把 stash 里的条目贴回 models.json（按 id 去重），返回贴回条数。
+/// 把 stash 里的条目贴回 models.json（按 id 去重），返回贴回条数；贴完删掉 stash。
 ///
 /// `availableModels` 若存在也要同步登记 —— `prune_in` 当时把它们从那里删掉了，
 /// 不同步就会留下「模型回来了但选项里没有」的半截状态。
@@ -265,6 +259,7 @@ fn restore_in(path: &Path, stash: &Path) -> usize {
     added.len()
 }
 
+#[cfg(test)]
 fn collect_owned(path: &Path, port: u16) -> Vec<Value> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
@@ -300,6 +295,7 @@ fn entry_key(item: &Value) -> (String, String) {
     )
 }
 
+#[cfg(test)]
 fn same_entry(a: &Value, b: &Value) -> bool {
     entry_key(a) == entry_key(b)
 }
@@ -397,36 +393,22 @@ fn prune_in(path: &Path, port: u16) -> Vec<String> {
     Vec::new()
 }
 
-/// 巡查三个端点：谁没在跑 —— 或者被总开关关掉了 —— 就把指向它的条目清掉。
-/// 返回 `(端口, 删除条数)`。
+/// 巡查三个端点：谁没在跑，就把指向它的条目清掉。返回 `(端口, 删除条数)`。
+///
+/// 这里只看「端口死没死」。是否该写入由各平台自己的开关决定，
+/// 不再有总开关这一层 —— 有的话会出现「面板上开着、模型列表里却没有」。
 pub fn prune_dead() -> Vec<(u16, usize)> {
     let mut report = Vec::new();
     for (port, name) in ENDPOINTS {
-        // 8901 是常驻网关：「端口在听」不等于「用户开着它」。自定义模型的总开关
-        // 关掉后，这套渠道就不该在 WorkBuddy 里留条目 —— 否则别处再写一次就复活了，
-        // 面板上显示的是「已关闭」，模型列表里却还能选，比不清理更糟。
-        let master_off = *port == 8901 && !crate::paths::load_config().freehub_inject;
-        let reason = if master_off {
-            Some("总开关已关闭")
-        } else if port_dead(*port) {
-            Some("没有在运行")
-        } else {
-            None
-        };
-        let Some(reason) = reason else {
+        if !port_dead(*port) {
             continue;
-        };
-        let removed = if master_off {
-            // 这类条目也要先暂存：可能是关闭期间又被别处写进来的，重新打开时应原样回来。
-            detach_port(*port)
-        } else {
-            prune_port(*port)
-        };
+        }
+        let removed = prune_port(*port);
         if removed.is_empty() {
             continue;
         }
         log_line(&format!(
-            "{name}（:{port}）{reason}，从 models.json 摘掉 {} 个条目：{}",
+            "{name}（:{port}）没有在运行，从 models.json 摘掉 {} 个条目：{}",
             removed.len(),
             removed.join(", ")
         ));

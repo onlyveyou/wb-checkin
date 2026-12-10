@@ -16,6 +16,7 @@ import type {
   LogRecord,
   FerryLogTail,
   FerryStatus,
+  FreeHubDailyCheck,
   FreeHubDiagnostics,
   FreeHubSelfcheck,
   FreeHubState,
@@ -28,6 +29,12 @@ import type {
   AntigravityLoginStatus,
   AntigravityQuota,
   AntigravityState,
+  LoomyLoginStart,
+  LoomyLoginStatus,
+  LoomyQuota,
+  LoomyCheckin,
+  LoomyCheckinResult,
+  LoomyState,
   InjectConfig,
   InjectEntry,
   OAuthPoll,
@@ -375,6 +382,10 @@ export const freehubDiagnostics = () => invoke<FreeHubDiagnostics>("freehub_diag
 /** 渠道自检：四个渠道各真发一次最小对话，逐条给结论（可能要等十几秒到两分钟）。 */
 export const freehubSelfcheck = () => invoke<FreeHubSelfcheck>("freehub_selfcheck");
 
+/** Any 里所有渠道的每日可用性自检：当天走缓存，force=true 才真发请求。 */
+export const freehubDailyCheck = (force = false) =>
+  invoke<FreeHubDailyCheck>("freehub_daily_check", { force });
+
 /** 在系统浏览器打开「申请 key」页。与 openLink 分开：那条只放行 workbuddy 站内地址。 */
 export const freehubOpen = (url: string) => invoke<void>("freehub_open", { url });
 
@@ -391,6 +402,14 @@ export const orcatermInjectModels = () => invoke<string>("orcaterm_inject_models
 export const orcatermLogin = () => invoke<{ ok: boolean; already?: boolean; started?: boolean; message: string }>("orcaterm_login");
 
 export const orcatermLoginStatus = () => invoke<OrcaTermLoginStatus>("orcaterm_login_status");
+
+/** 多账号：切换启用中的账号（同一时间只生效一个）。 */
+export const orcatermSetActive = (id: string) =>
+  invoke<{ ok: boolean; activeId: string; credential: boolean }>("orcaterm_set_active", { id });
+
+/** 多账号：移除一个账号，删的是启用中的那个时网关自动切到剩下的第一个。 */
+export const orcatermRemoveAccount = (id: string) =>
+  invoke<{ ok: boolean; activeId: string }>("orcaterm_remove_account", { id });
 
 /** models 传数组或换行/逗号分隔的字符串都行（网关侧统一解析）。 */
 export const orcatermSave = (
@@ -462,6 +481,49 @@ export const antigravitySave = (models: string[] | string) =>
 export const antigravityTest = (model?: string) =>
   invoke<FreeHubTestResult>("antigravity_test", { model: model ?? null });
 
+// ---------------------------------------------------------------------------
+// Loomy（讯飞桌面 AI 助理）：网页登录（浏览器收短信）+ 多账号，登录态 14 天
+// ---------------------------------------------------------------------------
+
+export const loomyState = () => invoke<LoomyState>("loomy_state");
+
+/** 打开本机登录页（浏览器里收短信验证码） */
+export const loomyLogin = () => invoke<LoomyLoginStart>("loomy_login");
+
+export const loomyLoginStatus = () => invoke<LoomyLoginStatus>("loomy_login_status");
+
+/** 切换启用中的账号（同一时间只能启用一个） */
+export const loomySetActive = (id: string) =>
+  invoke<{ ok: boolean; activeId: string }>("loomy_set_active", { id });
+
+export const loomyRemoveAccount = (id: string) =>
+  invoke<{ ok: boolean; activeId: string }>("loomy_remove", { id });
+
+export const loomyQuota = (force = false) =>
+  invoke<LoomyQuota & { ok?: boolean }>("loomy_quota", { force });
+
+/** 积分明细 + 今日签到态（workspace 域名，与模型网关共用同一份 session） */
+export const loomyPoints = () =>
+  invoke<{ ok: boolean; points?: LoomyQuota; checkin?: LoomyCheckin; error?: string }>("loomy_points");
+
+/**
+ * 每日签到。被讯飞风控要求人机验证时回 `needVerify: true` + `verifyUrl`，
+ * 面板在浏览器里打开 verifyUrl，验证页自己把结果回传给网关。
+ */
+export const loomyCheckin = () =>
+  invoke<LoomyCheckinResult>("loomy_checkin");
+
+export const loomySetAutoCheckin = (enabled: boolean) =>
+  invoke<{ ok: boolean; autoCheckin: boolean }>("loomy_set_auto_checkin", { enabled });
+
+export const loomySave = (models: string[] | string) =>
+  invoke<{ ok: boolean; models: string[] }>("loomy_save", { models });
+
+export const loomyLogout = () => invoke<{ ok: boolean }>("loomy_logout");
+
+export const loomyTest = (model?: string) =>
+  invoke<FreeHubTestResult>("loomy_test", { model: model ?? null });
+
 /** 最近报错：国际版摆渡 + 8901 网关两路合并，时间倒序。 */
 export const errorsRecent = (limit = 30) =>
   invoke<{ errors: ModelError[] }>("errors_recent", { limit });
@@ -470,11 +532,7 @@ export const freehubInjectModels = () => invoke<string>("freehub_inject_models")
 
 export const freehubInjectState = () => invoke<InjectConfig>("freehub_inject_state");
 
-/** 自定义模型的总开关：关掉立刻摘条目，打开按各平台原状态写回。 */
-export const freehubSetInjectAll = (enabled: boolean) =>
-  invoke<{ ok: boolean; enabled: boolean; message: string }>("freehub_set_inject_all", { enabled });
-
 export const freehubSetInject = (
-  provider: "orcaterm" | "doubao" | "antigravity",
+  provider: "orcaterm" | "doubao" | "antigravity" | "loomy" | "any",
   patch: { enabled?: boolean; rotate?: string[]; inject?: string[] },
 ) => invoke<{ ok: boolean; provider: string; inject: InjectEntry }>("freehub_set_inject", { provider, ...patch });

@@ -27,7 +27,13 @@ import { doubaoChat, doubaoCheckin, doubaoQuota, doubaoStatus, startAutoCheckin,
 
 /** 官方清单还没拉到时用的两条内置模型（快速 / 专家） */
 const DOUBAO_DEFAULT_IDS = ['doubao', 'doubao-turbo'];
-import { antigravityChat, antigravityQuota, antigravityStatus, antigravityStream, ANTIGRAVITY_MODELS } from './antigravity.mjs';
+import { antigravityChat, antigravityQuota, antigravityStatus, antigravityStream, ANTIGRAVITY_MODELS, systemProxy } from './antigravity.mjs';
+import {
+  sendSmsCode as loomySendSms, loginBySms as loomyLoginSms, queryBaseInfo as loomyBaseInfo,
+  fetchModels as loomyFetchModels, fetchQuota as loomyFetchQuota,
+  sessionAlive as loomySessionAlive, daysLeft as loomyDaysLeft,
+  modelHeaders as loomyModelHeaders, loomyBody, FALLBACK_MODELS as LOOMY_FALLBACK_MODELS, LOOMY_VERSION,
+} from './loomy.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 // 运行中的脚本版本：app 每次解包会写 .bundle-version，/health 上报它，
@@ -57,6 +63,23 @@ try { CONFIG_MTIME = statSync(CONFIG_PATH).mtimeMs; } catch {}
 const CURL = process.env.CURL_PATH || (process.platform === 'win32'
   ? (existsSync('C:\\Windows\\System32\\curl.exe') ? 'C:\\Windows\\System32\\curl.exe' : 'curl.exe')
   : '/usr/bin/curl');
+
+// 系统代理解析复用 antigravity.mjs 的 systemProxy()（含 macOS scutil / Windows 注册表 /
+// 环境变量 / SOCKS 回退且带缓存），避免两份逻辑漂移。
+// 背景：国际版 provider 曾把端口写死 127.0.0.1:10808，代理软件换端口后全部连不上，
+// 报「网络连接失败，请检查VPN」。改成 proxy='auto' 后由系统代理决定，端口变化无需改配置。
+/** 把渠道的 proxy 配置解析成实际可用的 --proxy 值；空串表示直连。 */
+function resolveProxy(raw) {
+  const p = String(raw || '').trim();
+  if (!p) return '';
+  if (p === 'auto') return systemProxy();
+  // 遗留写死端口 10808 且已不监听：自动降级到系统代理，老配置升级后无需手改。
+  if (/^https?:\/\/127\.0\.0\.1:10808\/?$/.test(p)) {
+    const sys = systemProxy();
+    if (sys && sys !== p) return sys;
+  }
+  return p;
+}
 
 /** 启动子进程（各平台登录器）用的 node：先自己的，再系统常见的；Windows 认 node.exe。 */
 function nodeCandidates() {
@@ -124,6 +147,28 @@ function ensureDefaults() {
     CFG.doubao = { models: [...DOUBAO_DEFAULT_IDS], autoCheckin: true };
     changed = true;
   }
+  // 豆包多账号：accounts[] 存全部登录过的号，activeId 指向启用中的那个。
+  // providers.doubao 只是「启用账号」的镜像 —— 转发路径只认 providers，与 Loomy 同构。
+  if (!Array.isArray(CFG.doubao.accounts)) { CFG.doubao.accounts = []; changed = true; }
+  if (typeof CFG.doubao.activeId !== 'string') { CFG.doubao.activeId = ''; changed = true; }
+  if (!CFG.doubao.checkins || typeof CFG.doubao.checkins !== 'object') { CFG.doubao.checkins = {}; changed = true; }
+  // 旧版单账号（cookie 直接躺在 providers.doubao 里）：迁进 accounts，activeId 指向它
+  if (!CFG.doubao.accounts.length && /sessionid=[^;]{6,}/i.test(CFG.providers.doubao?.cookie || '')) {
+    const legacy = CFG.providers.doubao;
+    const id = 'db_' + Math.random().toString(16).slice(2, 8);
+    CFG.doubao.accounts.push({
+      id,
+      label: String(legacy.note || '').replace(/^.*·\s*/, '') || '豆包账号 1',
+      cookie: String(legacy.cookie || ''),
+      device_id: String(legacy.device_id || ''),
+      web_id: String(legacy.web_id || ''),
+      fp: String(legacy.fp || ''),
+      addedAt: Math.floor(Date.now() / 1000),
+      dead: false,
+    });
+    CFG.doubao.activeId = id;
+    changed = true;
+  }
   if (!CFG.providers.antigravity) {
     CFG.providers.antigravity = {
       kind: 'antigravity', allowNoKey: true, apiKey: '',
@@ -138,11 +183,69 @@ function ensureDefaults() {
     CFG.antigravity = { models: [], labels: {}, quota: null };
     changed = true;
   }
+  // Loomy：模型网关本身 OpenAI 兼容。登录态（14 天）按账号存，
+  // OrcaTerm 多账号：accounts[] 存全部扫过的号（cookie/uin/csrf 每号一份），
+  // providers.orcaterm 只是启用账号的镜像。没有签到接口，只做账号切换。
+  if (!CFG.orcaterm) { CFG.orcaterm = { models: [], injectSystem: '', autoLock: true }; changed = true; }
+  if (!Array.isArray(CFG.orcaterm.accounts)) { CFG.orcaterm.accounts = []; changed = true; }
+  if (typeof CFG.orcaterm.activeId !== 'string') { CFG.orcaterm.activeId = ''; changed = true; }
+  // 旧版单账号（cookie 直接躺在 providers.orcaterm 里）：迁进 accounts
+  if (!CFG.orcaterm.accounts.length && /skey=[^;]{6,}/i.test(CFG.providers?.orcaterm?.cookie || '')) {
+    const legacy = CFG.providers.orcaterm;
+    const id = 'oc_' + Math.random().toString(16).slice(2, 8);
+    CFG.orcaterm.accounts.push({
+      id,
+      uin: String(legacy.uin || ''),
+      label: `OrcaTerm ${legacy.uin || ''}`.trim(),
+      cookie: String(legacy.cookie || ''),
+      csrf: String(legacy.csrf || ''),
+      addedAt: Math.floor(Date.now() / 1000),
+      dead: false,
+    });
+    CFG.orcaterm.activeId = id;
+    changed = true;
+  }
+
+  // 同一时间只把「启用中」那个账号的 session 镜像进 providers.loomy。
+  if (!CFG.providers.loomy) {
+    CFG.providers.loomy = {
+      kind: 'loomy', allowNoKey: true, apiKey: '',
+      endpoint: 'https://loomyad.xunfei.cn/api/v1/chat/completions',
+      phone: '', session: '', expireAt: 0, userid: '',
+      proxy: '', note: 'Loomy · 未登录', timeoutMs: 180000,
+    };
+    changed = true;
+  }
+  if (!CFG.loomy) {
+    CFG.loomy = { accounts: [], activeId: '', models: [], labels: {}, quota: null };
+    changed = true;
+  }
+  if (!Array.isArray(CFG.loomy.accounts)) { CFG.loomy.accounts = []; changed = true; }
+  if (typeof CFG.loomy.activeId !== 'string') { CFG.loomy.activeId = ''; changed = true; }
+  // 旧版是单账号（providers.loomy 里直接放 session + password）：迁成账号列表，
+  // 密码就地丢弃 —— 现在只认网页短信登录。
+  if (!CFG.loomy.accounts.length && CFG.providers.loomy?.session) {
+    const legacy = CFG.providers.loomy;
+    CFG.loomy.accounts.push({
+      id: 'lm_' + Math.random().toString(16).slice(2, 8),
+      phone: String(legacy.phone || ''),
+      userid: String(legacy.userid || ''),
+      session: String(legacy.session || ''),
+      expireAt: Number(legacy.expireAt || 0),
+      addedAt: Math.floor(Date.now() / 1000),
+      selected: Array.isArray(CFG.loomy.models) ? CFG.loomy.models : [],
+      available: [],
+    });
+    CFG.loomy.activeId = CFG.loomy.accounts[0].id;
+    delete CFG.providers.loomy.password;
+    changed = true;
+  }
   if (!CFG.inject) { CFG.inject = {}; changed = true; }
   const seed = {
     orcaterm: { rotate: CFG.orcaterm?.models || [] },
     doubao: { rotate: CFG.doubao?.models || [...DOUBAO_DEFAULT_IDS] },
     antigravity: { rotate: CFG.antigravity?.models || [] },
+    loomy: { rotate: CFG.loomy?.models || [] },
   };
   for (const [name, s] of Object.entries(seed)) {
     if (!CFG.inject[name]) {
@@ -155,6 +258,16 @@ function ensureDefaults() {
     if (!Array.isArray(cur.rotate)) { cur.rotate = s.rotate; changed = true; }
     if (!Array.isArray(cur.inject) || !cur.inject.length) { cur.inject = ['auto']; changed = true; }
   }
+  // 「Any」自己也有一个开关：只管它这一组（免费池里的 API 渠道）写不写进 WorkBuddy，
+  // 跟 OrcaTerm / 豆包 / Antigravity / Loomy 四个平台互不影响。默认放开 —— 渠道只要
+  // 没被停用，Any 的 auto 就该在模型列表里。
+  if (!CFG.inject.any) {
+    CFG.inject.any = { enabled: true, rotate: [], inject: ['auto'] };
+    changed = true;
+  } else if (typeof CFG.inject.any.enabled !== 'boolean') {
+    CFG.inject.any.enabled = true;
+    changed = true;
+  }
   // 0.12.x 写的 doubao-think / doubao-expert 是错的（两个其实是同一条默认路由），升上来就换掉。
   // doubao-auto 在 0.14.0 起是真模型（豆包 2.1 Auto），不再当遗留名处理。
   const legacy = ['doubao-think', 'doubao-expert'];
@@ -165,6 +278,7 @@ function ensureDefaults() {
   }
   if (CFG.tiers && !CFG.tiers.doubao) { CFG.tiers.doubao = ['doubao::auto']; changed = true; }
   if (CFG.tiers && !CFG.tiers.antigravity) { CFG.tiers.antigravity = ['antigravity::auto']; changed = true; }
+  if (CFG.tiers && !CFG.tiers.loomy) { CFG.tiers.loomy = ['loomy::auto']; changed = true; }
   if (changed) {
     PROVIDERS = { ...(CFG.providers || {}) };
     try {
@@ -175,6 +289,48 @@ function ensureDefaults() {
   }
 }
 ensureDefaults();
+
+// 豆包同理：providers.doubao 是「启用账号」的镜像。启动不重建的话，
+// 进程重启后会拿着旧 cookie 却对着新的账号列表，症状是「面板说登录了、聊天报未登录」。
+if (Array.isArray(CFG.doubao?.accounts) && CFG.doubao.accounts.length) {
+  try {
+    doubaoSyncProvider();
+  } catch (e) {
+    log('WARN', `豆包登录态回填失败：${e.message}`);
+  }
+}
+
+// OrcaTerm 同样：providers.orcaterm 只认启用账号那一份 cookie/uin/csrf
+if (Array.isArray(CFG.orcaterm?.accounts) && CFG.orcaterm.accounts.length) {
+  try {
+    orcaSyncProvider();
+  } catch (e) {
+    log('WARN', `OrcaTerm 登录态回填失败：${e.message}`);
+  }
+}
+
+// 启用中的 Loomy 账号镜像回 providers.loomy：转发路径只认这一份，
+// 启动时不重建一次的话，进程重启后可能拿着上一份 session 却对着新的账号列表。
+// 顺手把「勾选了哪些模型」也从该账号对齐一次 —— 只在内存里补齐，不写盘，
+// 下一次 loomySetActive/保存时才落盘，避免每次启动都重写 config.json。
+if (Array.isArray(CFG.loomy?.accounts) && CFG.loomy.accounts.length) {
+  try {
+    loomySyncProvider();
+    const active = loomyActiveAccount();
+    const all = (active?.available || []).map((m) => m.id);
+    if (!Array.isArray(CFG.loomy.models) || !CFG.loomy.models.length) {
+      const picked = (active?.selected || []).filter((m) => !all.length || all.includes(m));
+      CFG.loomy.models = picked.length ? picked : all;
+    }
+    CFG.inject = CFG.inject || {};
+    CFG.inject.loomy = {
+      ...(CFG.inject.loomy || { enabled: false, inject: ['auto'] }),
+      rotate: CFG.loomy.models,
+    };
+  } catch (e) {
+    log('WARN', `Loomy 登录态回填失败：${e.message}`);
+  }
+}
 
 // 启动后异步拉一次官方模型清单（6 小时缓存），清单变了下次保存/注入就用新的
 setTimeout(() => {
@@ -207,6 +363,10 @@ function rotateOf(name) {
     const fromQuota = (CFG.antigravity?.quota?.models || []).map((m) => m.id).filter(Boolean);
     return fromQuota.length ? fromQuota : ANTIGRAVITY_MODELS.map((m) => m.id);
   }
+  if (name === 'loomy') {
+    const list = CFG.loomy?.models;
+    return Array.isArray(list) ? list : [];
+  }
   return [];
 }
 
@@ -235,6 +395,8 @@ function resolveEntry(raw) {
     device_id: p.device_id || '',
     web_id: p.web_id || '',
     fp: p.fp || '',
+    // Loomy：登录态即 Bearer；kind=loomy 时 curlArgs 补 token / traceparent / loomy-version
+    session: p.session || '',
     // 单个模型可以覆盖超时（muse-glimmer 这类 60s+ 的慢模型需要）
     timeoutMs: limits?.timeoutMs || p.timeoutMs || CFG.attemptTimeoutMs || 30000,
     limits,
@@ -306,7 +468,7 @@ let ERROR_SEQ = 1;
 /** 把候选模型归到 app 里对应的页面：三个网页额度平台各自一页，其余算「自定义模型」。 */
 function channelOf(entry) {
   const kind = entry && entry.kind;
-  return kind === 'doubao' || kind === 'orcaterm' || kind === 'antigravity' ? kind : 'custom';
+  return kind === 'doubao' || kind === 'orcaterm' || kind === 'antigravity' || kind === 'loomy' ? kind : 'custom';
 }
 
 function recordError({ channel, source, model, status, message }) {
@@ -378,9 +540,14 @@ function candidates(requestedModel, bodyModels) {
   } else if (requestedModel && !/^(auto|free|free-auto|openrouter-free-auto)$/i.test(requestedModel)) {
     const e = lookup(requestedModel);
     if (e) head.push(e);
-    else if (requestedModel.includes('::')) {
-      // 客户端点名了队列外的 provider::model，也允许直接试一把
-      const dyn = resolveEntry(requestedModel);
+    else if (requestedModel.includes('::') || requestedModel.includes('/')) {
+      // 客户端点名了队列外的 provider::model / provider/model，也允许直接试一把。
+      // 网页额度渠道（loomy / doubao / antigravity / orcaterm）的条目常常不在队列里
+      // （它们不在 high/standard 的免费池里），但用户从 WorkBuddy 里点名了它，
+      // 就该发给它，而不是悄悄降级到队列里第一个可用渠道 —— 那样用户以为在用 Loomy，
+      // 实际回话的是 nvidia。
+      const raw = requestedModel.includes('::') ? requestedModel : requestedModel.replace('/', '::');
+      const dyn = resolveEntry(raw);
       if (!dyn.skip) head.push(dyn);
     }
   }
@@ -388,20 +555,27 @@ function candidates(requestedModel, bodyModels) {
   // 点名 provider::model（尤其 orcaterm::）时锁定该 provider：这是「独立切换点」，
   // 不能被队列里其他家抢先返回，否则用户以为在用 OrcaTerm、实际走的是别的免费池。
   const pinned = /^([\w-]+)::/.exec(requestedModel || '')?.[1];
-  const PINNED_KINDS = new Set(['orcaterm', 'doubao', 'antigravity']);
-  if (pinned && PINNED_KINDS.has(PROVIDERS[pinned]?.kind)) {
+  // 点名时按 kind 判断：`loomy/auto` 这种用斜杠写的点名，pinned 拿不到名字，
+  // 用「整串属于哪个 provider」反查一次，才能锁定到那一家而不是落到队列里第一家。
+  const PINNED_KINDS = new Set(['orcaterm', 'doubao', 'antigravity', 'loomy']);
+  const pinnedByKind = PINNED_KINDS.has(PROVIDERS[pinned]?.kind)
+    ? pinned
+    : (requestedModel.includes('::') || requestedModel.includes('/')
+      ? (requestedModel.split(/::|\//)[0] || '')
+      : '');
+  if (pinnedByKind && PINNED_KINDS.has(PROVIDERS[pinnedByKind]?.kind)) {
     // auto → 按 rotate 列表展开，按冷却状态排序后在内部轮换
-    if (requestedModel === pinned + '::auto') {
-      const names = rotateOf(pinned);
-      const entries = names.map((m) => resolveEntry(pinned + '::' + m)).filter((e) => !e.skip);
+    if (requestedModel === pinnedByKind + '::auto') {
+      const names = rotateOf(pinnedByKind);
+      const entries = names.map((m) => resolveEntry(pinnedByKind + '::' + m)).filter((e) => !e.skip);
       const warm = entries.filter((e) => stat(e.raw).cooldownUntil <= now);
       const cold = entries.filter((e) => stat(e.raw).cooldownUntil > now)
         .sort((a, b) => stat(a.raw).cooldownUntil - stat(b.raw).cooldownUntil);
       return [...warm, ...cold];
     }
-    const only = head.filter((e) => e.pname === pinned);
+    const only = head.filter((e) => e.pname === pinnedByKind);
     if (only.length) return only;
-    const dyn = resolveEntry(requestedModel);
+    const dyn = resolveEntry(requestedModel.includes('::') ? requestedModel : requestedModel.replace('/', '::'));
     return dyn.skip ? [] : [dyn];
   }
 
@@ -418,24 +592,41 @@ function candidates(requestedModel, bodyModels) {
 }
 
 // ── curl 调用 ─────────────────────────────────────────────────────────────
-function curlArgs(entry, extra = [], timeoutSec) {
+function curlArgs(entry, extra = [], timeoutSec, opts = {}) {
   const t = timeoutSec ?? entry.timeoutMs / 1000;
-  const args = ['-s', '--no-buffer', '--max-time', String(Math.max(5, Math.round(t)))];
-  if (entry.proxy) args.push('--proxy', entry.proxy);
+  // --max-time 限制的是「整个传输」，长回答会被它从中间砍断 —— 客户端看到的是「说到一半停了」。
+  // 流式因此拆成两段：建连（--connect-timeout）有限，总时长放宽到一个兜底值，
+  // 真正的「上游不再吐字」由上层空闲守卫判断（十几秒没字节就收尾）。
+  const args = opts.stream
+    ? ['-s', '--no-buffer', '--connect-timeout', '10', '--max-time', String(Math.max(900, Math.round(t) * 4))]
+    : ['-s', '--no-buffer', '--connect-timeout', '10', '--max-time', String(Math.max(5, Math.round(t)))];
+  const px = resolveProxy(entry.proxy);
+  if (px) args.push('--proxy', px);
   const isOrca = entry.kind === 'orcaterm';
   const url = isOrca
     ? entry.endpoint + '&csrfCode=' + encodeURIComponent(entry.csrf) + (extra.includes('-i') ? '&sseresume=true' : '')
     : entry.endpoint;
+  // Loomy 必须显式声明 charset：magpie-plugin-loomy 与 loomy2api 两边实测，
+  // 上游对没有 charset 的 body 按 GBK 解码，UTF-8 的中文会变乱码（长 system 直接校验失败）。
   args.push('-X', 'POST', url,
-    '-H', 'Content-Type: application/json',
-    '-H', 'HTTP-Referer: http://127.0.0.1:' + PORT,
-    '-H', 'X-Title: wb-checkin-gateway');
+    '-H', entry.kind === 'loomy' ? 'Content-Type: application/json; charset=utf-8' : 'Content-Type: application/json');
+  // Loomy 是讯飞的上游，别把「本地网关」的身份头也带过去（多两个非标准头只会更像脚本）
+  if (entry.kind !== 'loomy') {
+    args.push('-H', 'HTTP-Referer: http://127.0.0.1:' + PORT, '-H', 'X-Title: wb-checkin-gateway');
+  }
   if (isOrca) {
     // 上游靠 cookie 鉴权，Accept 必须 text/event-stream（SSE），且不能有 Authorization
     args.push('-H', 'Accept: text/event-stream');
     if (entry.cookie) args.push('-H', 'Cookie: ' + entry.cookie);
   }
   for (const [k, v] of Object.entries(entry.headers)) args.push('-H', `${k}: ${v}`);
+  // Loomy：session 当 Bearer，另外三个头是上游硬要求（缺 traceparent 会挂到超时）
+  if (entry.kind === 'loomy' && entry.session) {
+    for (const [k, v] of Object.entries(loomyModelHeaders(entry.session))) {
+      if (k === 'Content-Type' || k === 'Accept') continue;
+      args.push('-H', `${k}: ${v}`);
+    }
+  }
   args.push('--data-binary', '@-', ...extra);
   if (entry.apiKey && !isOrca) args.push('-H', `Authorization: Bearer ${entry.apiKey}`);
   return args;
@@ -588,15 +779,40 @@ function requestOnce(entry, bodyStr, timeoutSec) {
 function streamOnce(entry, bodyStr, timeoutSec) {
   const started = Date.now();
   return new Promise((resolve) => {
-    const child = spawn(CURL, curlArgs(entry, ['-i'], timeoutSec));
+    const child = spawn(CURL, curlArgs(entry, ['-i'], timeoutSec, { stream: true }));
     let headerBuf = Buffer.alloc(0);
     let handedOff = false;
     let failed = false;
     let statusCode = 0;
     const tail = [];
     let done = false;
+    let headTimer = null;
 
-    const settle = (obj) => { if (!done) { done = true; resolve(obj); } };
+    const settle = (obj) => {
+      if (done) return;
+      done = true;
+      if (headTimer) { clearTimeout(headTimer); headTimer = null; }
+      resolve(obj);
+    };
+
+    // 等响应头的兜底：连上了但上游迟迟不回响应头时，connect-timeout 管不到，
+    // 流式的 max-time 又放宽到 15 分钟，这里不掐就会一个候选吃掉整个降级预算。
+    // 一拿到 200 头就解除 —— 之后交给空闲守卫。
+    //
+    // Loomy 上游是「排队型」而不是「死掉型」：2026-12 实测同一账号同一份请求，
+    // 首字节在 16s / 39s / 70s / 94s / 105s 之间波动，全部最终返回 200 且正常出字。
+    // 之前按 20 秒掐断，等于把「慢但会来」的响应全判成故障 —— 用户看到的就是
+    // 无论怎么点都 502 / 挂起。这里必须给到排队上限之上（150s），
+    // 真正的「永远不来」由 curl 的 --max-time 与上层空闲守卫兜底。
+    const waitHeads = entry.kind === 'loomy'
+      ? Math.max(150, Math.min(180, Math.round(timeoutSec ?? 180)))
+      : Math.max(20, Math.min(60, Math.round(timeoutSec ?? 60)));
+    headTimer = setTimeout(() => {
+      if (handedOff || failed || done) return;
+      settle({ code: 0, error: `${waitHeads}s 内没等到上游响应头`, body: '', ms: Date.now() - started });
+      try { child.kill('SIGKILL'); } catch {}
+    }, waitHeads * 1000);
+    if (headTimer.unref) headTimer.unref();
 
     child.stdout.on('data', (d) => {
       if (handedOff) return;
@@ -636,7 +852,14 @@ function streamOnce(entry, bodyStr, timeoutSec) {
 
 /** 按模型上限钳制采样参数，并按输入模态过滤不兼容的模型 */
 function clampBody(payload, entry) {
-  const lim = entry.limits;
+  // Loomy 的 providers 里没有 limits，但它的模型（1017 / spark-x2.6 等）即使是
+  // reasoning_effort:none 也照样吐 reasoning_content。WorkBuddy 默认 max_tokens=16/32
+  // 会被思考吃光，正文空、网关只能回填思考过程 —— 用户看到的就是「答非所问 / 截断」。
+  // 统一给 Loomy 抬一个输出下限，保证思考之后还有正文空间（直连实测 64 就能出正文，
+  // 给 512 是留出长问题+多轮思考的余量，不影响计费：按实际 token 结算）。
+  const lim = entry.kind === 'loomy' && !entry.limits
+    ? { minOut: 512 }
+    : entry.limits;
   const out = { ...payload, model: entry.model };
   // 网关自己的多候选字段不能透传：NVIDIA 会直接 400 Unsupported parameter(s): models
   delete out.models;
@@ -750,6 +973,19 @@ function classify(entry, code, bodyStr) {
       reason: '豆包登录态已失效（710012001）：到「豆包」面板重新登录一次即可',
     };
   }
+  // Loomy 的明确失效码：只有这两个代表 session 真的废了。
+  // 静默挂起、0 字节、超时都不算 —— 那是上游准入层的问题，把账号标死只会让用户白重登。
+  // 匹配用「独立数字 token」，避免正文里别的时间戳/ID 撞上。
+  {
+    const m = /(?<!\d)(020002|100002)(?!\d)/.exec(bodyStr);
+    if (m) {
+      return {
+        retry: true, accountWide: true, cooldown: COOLDOWN_RISK,
+        reason: `Loomy 登录态已失效（${m[1]}）：到「Loomy」面板重新登录一次即可；`
+          + '其它平台不受影响，本轮会换到别家继续',
+      };
+    }
+  }
 
   if (code === 429) {
     // 账号级日额度：同一 provider 下所有模型共用一个池，换模型没用，立刻停并说清原因
@@ -767,6 +1003,15 @@ function classify(entry, code, bodyStr) {
   }
   if (code === 402) return { retry: true, cooldown: COOLDOWN_5XX, reason: '402 余额/额度不足 ' + errMsg.slice(0, 60) };
   if (code === 410) return { retry: true, cooldown: COOLDOWN_TIMEOUT, reason: '410 模型已下线 ' + errMsg.slice(0, 60) };
+  // Loomy 的「模型无可用后端」：上游调度器明确说了 provider 侧没有实例（venus），
+  // 不是我们请求的问题，也不是账号失效。冷却 30 秒后重试即可，期间换家。
+  if (/no_provider_error/.test(bodyStr)) {
+    return {
+      retry: true, cooldown: COOLDOWN_5XX,
+      reason: `${entry.pname} 该模型暂时没有可用后端（no_provider_error）：换下一个候选；`
+        + '这类失败与请求格式无关，同一个模型过一会儿可能自己恢复',
+    };
+  }
   if (code >= 500) return { retry: true, cooldown: COOLDOWN_5XX, reason: code + ' ' + errMsg.slice(0, 80) };
   if (code === 422) return { retry: true, cooldown: COOLDOWN_5XX, reason: '422 ' + errMsg.slice(0, 80) };
   if (code === 200) {
@@ -781,7 +1026,20 @@ function classify(entry, code, bodyStr) {
     const cut = /[\u4e00-\u9fa5]/.test(errMsg) ? errMsg.slice(0, 300) : errMsg.slice(0, 70);
     return { retry: true, cooldown: COOLDOWN_TIMEOUT, reason: `${code} ${entry.pname} 鉴权/未开通：${cut}` };
   }
+  // 400/404/415 以前一律「客户端请求问题，直接透传」。实际成因几乎都是这一家上游不认某个字段
+  // （stream_options / parallel_tool_calls / response_format / developer role / 思考参数…），
+  // 透传的代价是：明明换个模型就能用，用户只看到一句 400，以为整个代理坏了。
+  // 改成只短冷却这一家、继续换下一家；请求体一个字不动，客户端无感。
+  // 冷却时间特意取短值 —— 真正的请求体错误会让所有候选一起 400，别把整池锁五分钟。
+  if (code === 400 || code === 404 || code === 415) {
+    const cut = /[\u4e00-\u9fa5]/.test(errMsg) ? errMsg.slice(0, 200) : errMsg.slice(0, 120);
+    return {
+      retry: true, cooldown: 45 * 1000, modelScope: true,
+      reason: `${code} 被 ${entry.pname} 拒绝（字段不兼容）：${cut}`,
+    };
+  }
   return { retry: false, passthrough: true };
+
 }
 
 // ── 主逻辑 ────────────────────────────────────────────────────────────────
@@ -830,7 +1088,7 @@ function credFp(value) {
 }
 function credOf(kind) {
   const p = PROVIDERS[kind] || {};
-  return p.cookie || p.refresh_token || p.apiKey || '';
+  return p.cookie || p.refresh_token || p.session || p.apiKey || '';
 }
 function markAuthFailed(kind, message, code = 401) {
   const fp = credFp(credOf(kind));
@@ -852,8 +1110,37 @@ function authFailed(kind) {
 }
 
 /** OrcaTerm 是否已登录（cookie 里有 skey、且没被上游拒过）。 */
+function orcaAccounts() {
+  return Array.isArray(CFG.orcaterm?.accounts) ? CFG.orcaterm.accounts : [];
+}
+function orcaActiveAccount() {
+  return orcaAccounts().find((a) => a.id === CFG.orcaterm?.activeId) || null;
+}
+function orcaAccountAlive(account) {
+  return /skey=[^;]{6,}/i.test(account?.cookie || '');
+}
+/** 把启用中的 OrcaTerm 账号镜像进 providers.orcaterm —— 转发路径只认这一份 */
+function orcaSyncProvider() {
+  const account = orcaActiveAccount();
+  const prev = CFG.providers.orcaterm || {};
+  CFG.providers.orcaterm = {
+    ...prev,
+    kind: 'orcaterm',
+    allowNoKey: true,
+    apiKey: '',
+    endpoint: prev.endpoint || 'https://lightai.cloud.tencent.com/assistant/chat?name=orcaterm&mode=0',
+    cookie: account?.cookie || '',
+    uin: account?.uin || '',
+    csrf: account?.csrf || '',
+    note: account ? `OrcaTerm · ${account.label || account.uin || '已登录'}` : 'OrcaTerm · 未登录',
+    timeoutMs: prev.timeoutMs || 120000,
+  };
+  return account;
+}
 function orcaLoggedIn() {
-  const c = PROVIDERS.orcaterm?.cookie || '';
+  const account = orcaActiveAccount();
+  // 账号列表为空时退回旧行为（只看 providers 里那份 cookie），迁移前后都能用
+  const c = account ? account.cookie : (PROVIDERS.orcaterm?.cookie || '');
   if (!/skey=[^;]{6,}/i.test(c)) return false;
   return !authFailed('orcaterm');
 }
@@ -873,15 +1160,66 @@ function wantsChannel(payload, requested, pattern, tierName) {
   if (pattern.test(String(requested || ''))) return true;
   if (TIER === tierName) return true;
   const list = Array.isArray(payload.models) ? payload.models.filter(Boolean) : [];
-  return list.length > 0 && list.every((m) => pattern.test(String(m)));
+  if (list.length > 0 && list.every((m) => pattern.test(String(m)))) return true;
+  // 「自动」类模型名（auto / free / 自定义别名）不是任何一家专属：它可能是客户端自己的
+  // 别名，也可能是队列里的某个 auto。单凭这个名字不能断定用户要的是这一家 ——
+  // 否则 high 分组下每个 auto 请求都会被当成 Loomy / OrcaTerm 的点名请求，被
+  // 登录拦截抢先回 401，而队列里明明有别的渠道可用。
+  return GENERIC_MODEL.test(String(requested || '')) && wantsGeneric(requested, tierName);
+}
+
+/** 客户端常见的「交给网关挑」写法：这些名字本身不代表某一家上游。 */
+const GENERIC_MODEL = /^(auto|free|free-auto|openrouter-free-auto|default|any)$/i;
+
+/** 泛化模型名是否真的要落到这一家：看队列里有没有它的条目。 */
+function wantsGeneric(requested, tierName) {
+  const kinds = QUEUE.filter((e) => (PROVIDERS[e.pname]?.kind || e.pname) === tierName);
+  if (!kinds.length) return false;
+  const name = String(requested || '').toLowerCase();
+  // 名字里带了别的渠道前缀（orcaterm::auto）就不算泛化
+  return !/^[\w-]+::/.test(requested) || name.startsWith(tierName + '::');
 }
 
 function wantsOrca(payload, requested) {
   return wantsChannel(payload, requested, /^orcaterm[\/:]/i, 'orcaterm');
 }
 /** 豆包网页额度：页面内 fetch 才能拿到站点签名 */
+function doubaoAccounts() {
+  return Array.isArray(CFG.doubao?.accounts) ? CFG.doubao.accounts : [];
+}
+function doubaoActiveAccount() {
+  return doubaoAccounts().find((a) => a.id === CFG.doubao?.activeId) || null;
+}
+/** cookie 里有没有能用的 sessionid（豆包的登录判据只有这一条） */
+function doubaoAccountAlive(account) {
+  return /sessionid=[^;]{6,}/i.test(account?.cookie || '');
+}
+/** 把启用中的账号镜像进 providers.doubao —— 转发路径只认这一份，与 Loomy 同构 */
+function doubaoSyncProvider() {
+  const account = doubaoActiveAccount();
+  const prev = CFG.providers.doubao || {};
+  CFG.providers.doubao = {
+    ...prev,
+    kind: 'doubao',
+    allowNoKey: true,
+    apiKey: '',
+    endpoint: prev.endpoint || 'https://www.doubao.com/chat/completion',
+    cookie: account?.cookie || '',
+    device_id: account?.device_id || '',
+    web_id: account?.web_id || '',
+    fp: account?.fp || '',
+    note: account ? `豆包 · ${account.label || '已登录'}` : '豆包网页额度 · 未登录',
+    timeoutMs: prev.timeoutMs || 180000,
+  };
+  return account;
+}
 function doubaoLoggedIn() {
-  return /sessionid=[^;]{6,}/i.test(PROVIDERS.doubao?.cookie || '');
+  return doubaoAccountAlive(doubaoActiveAccount())
+    && /sessionid=[^;]{6,}/i.test(PROVIDERS.doubao?.cookie || '');
+}
+/** 北京时间的今天，签到日期一律按这个算（与豆包服务端对齐） */
+function doubaoBeijingToday() {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
 }
 const DOUBAO_LOGIN_HINT = '豆包未登录：请在 WB-Checkin 软件的「豆包」标签里点「登录豆包」，'
   + '登录后 cookie 自动写入本机网关，额度直接走你的豆包账号。';
@@ -900,6 +1238,352 @@ const ANTIGRAVITY_LOGIN_HINT = 'Antigravity 未登录：请在 WB-Checkin 软件
 function wantsAntigravity(payload, requested) {
   return wantsChannel(payload, requested, /^antigravity[\/:]/i, 'antigravity');
 }
+/** Loomy（讯飞桌面 AI 助理）：模型网关 OpenAI 兼容，登录态当 Bearer 直接反代 */
+function loomyMaskPhone(phone) {
+  return String(phone || '').replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2');
+}
+function loomyAccounts() {
+  return Array.isArray(CFG.loomy?.accounts) ? CFG.loomy.accounts : [];
+}
+function loomyActiveAccount() {
+  return loomyAccounts().find((a) => a.id === CFG.loomy?.activeId) || null;
+}
+/**
+ * 账号是否可用 —— 只认「有没有 session」，不用本地估算的 expireAt 卡人。
+ *
+ * 上游登录只回 {session, userid, phone}，没有到期时刻；expireAt 是按 14 天估的。
+ * 拿估算值当事实的代价：账号满两周就被我们自己判死、请求根本不发出去，而上游
+ * 其实照常放行。真失效由上游的 020002 / 100002 说话（见 classify）。
+ * expireAt 保留，只作面板上的「大约剩几天」展示。
+ */
+function loomyAccountAlive(account) {
+  return Boolean(account && account.session);
+}
+/** 把「启用中」的账号镜像进 providers.loomy —— 转发路径只认这一份 */
+function loomySyncProvider() {
+  const account = loomyActiveAccount();
+  const prev = CFG.providers.loomy || {};
+  CFG.providers.loomy = {
+    ...prev,
+    kind: 'loomy',
+    allowNoKey: true,
+    apiKey: '',
+    endpoint: prev.endpoint || 'https://loomyad.xunfei.cn/api/v1/chat/completions',
+    session: account?.session || '',
+    phone: account?.phone || '',
+    userid: account?.userid || '',
+    expireAt: Number(account?.expireAt || 0),
+    note: account ? `Loomy · ${loomyMaskPhone(account.phone) || '已登录'}` : 'Loomy · 未登录',
+    timeoutMs: prev.timeoutMs || 180000,
+  };
+  delete CFG.providers.loomy.password;
+  return account;
+}
+function loomyLoggedIn() {
+  return loomyAccountAlive(loomyActiveAccount()) && !authFailed('loomy');
+}
+const LOOMY_LOGIN_HINT = 'Loomy 未登录：到 WB-Checkin 的「Loomy」页点「网页登录」，'
+  + '在浏览器里用手机号和短信验证码登录一次即可。登录态实际有效期由上游决定'
+  + '（通常能撑两周以上），失效时面板会提示重新登录。';
+/**
+ * 只检查「有没有 session」。真实有效性交给上游：020002 / 100002 出现时 classify 会
+ * 明确告诉客户端去重登。这里不再按本地估算的 14 天把账号判死 —— 上游实测会继续放行，
+ * 自己判死等于把好账号锁在门外。
+ */
+async function ensureLoomySession() {
+  return loomyLoggedIn();
+}
+
+// ── Loomy 网页登录：一次性票据 + 本机登录页 ─────────────────────────────
+const LOOMY_LOGIN_TICKETS = new Map();
+let LOOMY_LOGIN_STATE = { state: 'idle', message: '', phone: '', at: 0 };
+
+function loomyNewTicket() {
+  const now = Date.now();
+  for (const [key, exp] of LOOMY_LOGIN_TICKETS) if (exp < now) LOOMY_LOGIN_TICKETS.delete(key);
+  const ticket = crypto.randomUUID().replace(/-/g, '');
+  LOOMY_LOGIN_TICKETS.set(ticket, now + 10 * 60 * 1000);
+  return ticket;
+}
+function loomyCheckTicket(ticket) {
+  const exp = LOOMY_LOGIN_TICKETS.get(String(ticket || ''));
+  if (!exp || exp < Date.now()) throw new Error('登录页已过期，请回到面板重新点「网页登录」');
+}
+function openInBrowser(url) {
+  const [bin, argv] = process.platform === 'win32'
+    ? ['cmd', ['/c', 'start', '', url]]
+    : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+  try {
+    const child = spawn(bin, argv, { detached: true, stdio: 'ignore' });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** 切换启用账号：镜像 session、模型勾选、积分，并重建注入列表 */
+function loomySetActive(id) {
+  const account = loomyAccounts().find((a) => a.id === id) || null;
+  CFG.loomy.activeId = account?.id || '';
+  loomySyncProvider();
+  const all = (account?.available || []).map((m) => m.id);
+  const selected = (account?.selected || []).filter((m) => !all.length || all.includes(m));
+  // 没勾过就默认全选：新账号第一次登录时不该是空列表
+  CFG.loomy.models = selected.length ? selected : all;
+  if (account) account.selected = CFG.loomy.models;
+  CFG.inject = CFG.inject || {};
+  CFG.inject.loomy = {
+    ...(CFG.inject.loomy || { enabled: false, inject: ['auto'] }),
+    rotate: CFG.loomy.models,
+  };
+  CFG.loomy.quota = account?.quota || null;
+  if (AUTH_FAILED.delete('loomy')) saveAuthFailed();
+  saveConfig();
+  reloadConfig({ keepTier: true });
+  return account;
+}
+function wantsLoomy(payload, requested) {
+  return wantsChannel(payload, requested, /^loomy[\/:]/i, 'loomy');
+}
+
+// ── Loomy 积分与每日签到（workspace 域名，与模型网关分开）─────────────────
+// 聊天走 loomyad.xunfei.cn/api/v1（Bearer session）；积分和签到走
+// loomy.xunfei.cn/api/workspace（账号服务）。实测同一份 session 两边通用。
+//
+// 与模型侧不同的三点（都是实测结论，别照搬模型那条路的写法）：
+//   1. 签到必须带 `Origin: https://loomy.xunfei.cn`，模型侧不能带；
+//   2. `points/daily-check-in` 是幂等的：同一个 businessDate 重复 POST 回
+//      status=claimed，已领过的号再点也不会报错，所以网关可以放心重试；
+//   3. businessDate 必须是**服务端认的北京今天**，猜错一个日期就吃
+//      DAILY_CHECK_IN_DATE_CHANGED(409)。所以一律以 points-summary 返回的
+//      dailyCheckIn.businessDate 为准，不自己算。
+const LOOMY_WORKSPACE_BASE = 'https://loomy.xunfei.cn/api/workspace';
+/** 奖励领取被风控要求人机验证（GeeTest v4）；与客户端同名 */
+const FREE_REWARD_VERIFICATION_REQUIRED = 'FREE_REWARD_VERIFICATION_REQUIRED';
+
+/** W3C traceparent 的 ids；网关没有 node:crypto，只能用全局 crypto.randomUUID */
+function loomyTraceId() {
+  const hex = (n) => crypto.randomUUID().replace(/-/g, '').slice(0, n);
+  return `${hex(32)}-${hex(16)}`;
+}
+
+function loomyWorkspaceHeaders(session) {
+  return {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${session}`,
+    token: session,
+    'X-Loomy-Client': `loomy-desktop/${LOOMY_VERSION}`,
+    Origin: 'https://loomy.xunfei.cn',
+    traceparent: `00-${loomyTraceId()}-01`,
+  };
+}
+
+/** workspace 请求：成功返 data；风控挑战抛出带 challenge 的错误，其余抛原文 */
+function loomyWorkspaceCall(session, pathname, { method = 'GET', body = null } = {}) {
+  const headers = loomyWorkspaceHeaders(session);
+  const args = ['-sS', '--max-time', '25', '-X', method, `${LOOMY_WORKSPACE_BASE}/${pathname}`,
+    '-w', '\n@@%{http_code}'];
+  const proxy = resolveProxy(CFG.providers.loomy?.proxy);
+  if (proxy) args.push('--proxy', proxy);
+  for (const [k, v] of Object.entries(headers)) args.push('-H', `${k}: ${v}`);
+  const payload = body ? JSON.stringify(body) : '';
+  if (payload) args.push('--data-binary', '@-');
+  const r = spawnSync(CURL, args, { input: payload || undefined, encoding: 'utf8', timeout: 35000 });
+  const out = String(r.stdout || '');
+  const at = out.lastIndexOf('\n@@');
+  const status = at === -1 ? 0 : parseInt(out.slice(at + 3).trim(), 10) || 0;
+  const text = at === -1 ? out : out.slice(0, at);
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (!json) throw new Error(`Loomy 积分接口 HTTP ${status || '?'}：${String(text).slice(0, 160) || '空响应'}`);
+  if (status === 401 || status === 403 && !json.code) {
+    markAuthFailed('loomy', 'Loomy 登录态已失效，请到「Loomy」页重新网页登录', 401);
+    throw new Error('Loomy 登录态已失效，请重新网页登录');
+  }
+  // 风控挑战：客户端拿这组字段弹 GeeTest，验完带 X-Loomy-Reward-Verification 重发
+  if (json.code === FREE_REWARD_VERIFICATION_REQUIRED) {
+    const src = json.verificationId ? json : (json.data || {});
+    const err = new Error('领取积分需要安全验证');
+    err.challenge = {
+      verificationId: String(src.verificationId || ''),
+      captchaId: String(src.captchaId || ''),
+      expiresAt: Number(src.expiresAt || 0) || Date.parse(src.expiresAt || '') || 0,
+    };
+    throw err;
+  }
+  if (json.success !== true) {
+    const err = new Error(String(json.error || json.message || json.code || `HTTP ${status}`).slice(0, 300));
+    err.code = String(json.code || '');
+    throw err;
+  }
+  return json.data;
+}
+
+/** 读积分：永久 + 每日 + 今日签到状态。businessDate/resetsAt 都由服务端给。 */
+function loomyFetchPoints(account) {
+  const data = loomyWorkspaceCall(account.session, 'auth/points-summary') || {};
+  const c = data.dailyCheckIn || null;
+  return {
+    permanent: Number(data.permanent ?? 0),
+    daily: Number(data.daily ?? 0),
+    available: Number(data.permanent ?? 0) + Number(data.daily ?? 0),
+    checkin: c ? {
+      status: String(c.status || ''),
+      amount: Number(c.amount ?? 0),
+      businessDate: String(c.businessDate || ''),
+      resetsAt: String(c.resetsAt || ''),
+    } : null,
+    updatedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+/** 北京时间的今天（YYYY-MM-DD），只在拿不到服务端 businessDate 时兜底 */
+function loomyBeijingToday() {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * 签到。`verificationId` 来自面板完成 GeeTest 后的回传。
+ *
+ * 幂等：服务端对同一 businessDate 重复签到返回 status=claimed 而不报错，
+ * 所以「已签到」不会被当成失败。风控挑战会带 `challenge` 向上抛，
+ * 由面板弹验证窗口，验完带 verificationId 重调一次。
+ */
+/** 面板用的签到态：服务端 status 优先，本机记录只用来解释「为什么没签上」 */function checkinState(points) {
+  const c = points?.checkin || null;
+  const local = CFG.loomy?.checkin || null;
+  return {
+    status: c?.status || 'unknown',
+    amount: Number(c?.amount ?? 0),
+    businessDate: c?.businessDate || '',
+    resetsAt: c?.resetsAt || '',
+    claimedToday: c?.status === 'claimed',
+    autoCheckin: CFG.loomy?.autoCheckin !== false,
+    lastResult: local?.result || '',
+    lastMessage: local?.message || '',
+    lastAt: Number(local?.at || 0),
+  };
+}
+
+function loomyCheckin(account, { verificationId = '' } = {}) {
+  if (!account?.session) throw new Error('Loomy 未登录，无法签到');
+  const points = loomyFetchPoints(account);
+  const state = points.checkin;
+  // 拿到服务端的业务日期才算数：自己按本机时区算会在跨日 / 时区差时被拒
+  const businessDate = state?.businessDate || loomyBeijingToday();
+  if (state?.status === 'claimed' && state.businessDate === businessDate) {
+    return { ok: true, already: true, message: '今天已签到', amount: state.amount, businessDate, points };
+  }
+  if (state?.status === 'inactive') {
+    return { ok: false, inactive: true, message: '当前账号不参与每日签到（团队 / 企业号）', businessDate, points };
+  }
+  const headers = loomyWorkspaceHeaders(account.session);
+  if (verificationId) headers['X-Loomy-Reward-Verification'] = verificationId;
+  const args = ['-sS', '--max-time', '25', '-X', 'POST', `${LOOMY_WORKSPACE_BASE}/points/daily-check-in`,
+    '-w', '\n@@%{http_code}'];
+  const proxy = resolveProxy(CFG.providers.loomy?.proxy);
+  if (proxy) args.push('--proxy', proxy);
+  for (const [k, v] of Object.entries(headers)) args.push('-H', `${k}: ${v}`);
+  // body 必须走 --data-binary @- 从 stdin 读；漏了这行 curl 不发 body，
+  // 上游直接回 INVALID_REQUEST / 积分请求参数无效（曾常年误报成 businessDate 算错）。
+  args.push('--data-binary', '@-');
+  const r = spawnSync(CURL, args, {
+    input: JSON.stringify({ businessDate }), encoding: 'utf8', timeout: 35000,
+  });
+  const out = String(r.stdout || '');
+  const at = out.lastIndexOf('\n@@');
+  const status = at === -1 ? 0 : parseInt(out.slice(at + 3).trim(), 10) || 0;
+  let json = null;
+  try { json = JSON.parse(at === -1 ? out : out.slice(0, at)); } catch {}
+  if (!json) throw new Error(`签到接口 HTTP ${status || '?'}：${String(out).slice(0, 160) || '空响应'}`);
+
+  if (json.code === FREE_REWARD_VERIFICATION_REQUIRED) {
+    const src = json.verificationId ? json : (json.data || {});
+    const err = new Error('领取积分需要安全验证');
+    err.challenge = {
+      verificationId: String(src.verificationId || ''),
+      captchaId: String(src.captchaId || ''),
+      expiresAt: Number(src.expiresAt || 0) || Date.parse(src.expiresAt || '') || 0,
+    };
+    throw err;
+  }
+  if (json.success !== true) {
+    const message = String(json.error || json.message || json.code || `HTTP ${status}`).slice(0, 300);
+    // 日期漂移：下一次 loomyFetchPoints 会拿到新的 businessDate，让面板刷新重试
+    if (json.code === 'DAILY_CHECK_IN_DATE_CHANGED') {
+      return { ok: false, retryable: true, message, businessDate, points };
+    }
+    const err = new Error(message);
+    err.code = String(json.code || '');
+    throw err;
+  }
+  const got = json.data?.dailyCheckIn || {};
+  const claimed = got.status === 'claimed' && (!got.businessDate || got.businessDate === businessDate);
+  if (!claimed) {
+    // 成功码但没真签上：如实记成失败，别让面板显示「签到成功」
+    return { ok: false, message: `服务端返回成功但状态未确认（${got.status || '未知'}）`, businessDate, points };
+  }
+  return {
+    ok: true,
+    already: false,
+    message: `签到成功，+${Number(got.amount ?? 0)} 积分`,
+    amount: Number(got.amount ?? 0),
+    businessDate,
+    points,
+  };
+}
+
+let loomyAutoCheckinTimer = null;
+/** 与豆包同款：启动 15 秒后试一次，之后每小时一次；跨日会自动补签 */
+function startLoomyAutoCheckin() {
+  if (loomyAutoCheckinTimer) return;
+  const run = () => {
+    try {
+      if (CFG.loomy?.autoCheckin === false) return;
+      const account = loomyActiveAccount();
+      // 未登录、已过期、当天已签，都不该发请求
+      if (!loomyLoggedIn()) return;
+      const today = loomyBeijingToday();
+      if (CFG.loomy?.checkin?.date === today) return;
+      const r = loomyCheckin(account, {});
+      CFG.loomy.checkin = {
+        date: today, result: r.ok ? (r.already ? 'already' : 'ok') : 'failed',
+        message: r.message, amount: r.amount || 0, at: Date.now(),
+      };
+      if (r.points) {
+        CFG.loomy.quota = r.points;
+        if (account) account.quota = r.points;
+      }
+      saveConfig();
+      if (r.ok) log('INFO', `Loomy 自动签到：${r.message}（${loomyMaskPhone(account?.phone)}）`);
+    } catch (e) {
+      // 风控挑战只记一笔，留给面板里人工弹验证窗口
+      const detail = e.challenge ? '需要安全验证，请到「Loomy」页手动签到' : e.message;
+      CFG.loomy = CFG.loomy || {};
+      CFG.loomy.checkin = { date: loomyBeijingToday(), result: 'blocked', message: detail, at: Date.now() };
+      try { saveConfig(); } catch {}
+      log('WARN', `Loomy 自动签到失败：${detail}`);
+    }
+  };
+  setTimeout(run, 15000);
+  loomyAutoCheckinTimer = setInterval(run, 3600 * 1000);
+  loomyAutoCheckinTimer.unref?.();
+}
+
+/**
+ * 泛化的 auto 请求会不会真的走到这家。
+ *
+ * 队列是「warm 在前、cold 在后」按顺序试的，只有这家排在队首、且队列里没有别家
+ * 可用时，auto 才必然落到它头上。其余情况（队列里还有 nvidia / groq 等）未登录
+ * 的这一家只是被跳过的那一条，不该把整个请求拦成 401 —— 那会让「明明有别的渠道
+ * 可用」的 auto 请求直接失败。
+ */
+function channelWouldBeUsed(requested, kind) {
+  if (new RegExp('^' + kind + '[\\/:]', 'i').test(String(requested || ''))) return true;
+  return QUEUE.filter((e) => (PROVIDERS[e.pname]?.kind || e.pname) !== kind).length === 0;
+}
+
 /**
  * 豆包会话指纹：同一个 WorkBuddy 会话 → 同一条豆包对话。
  *
@@ -948,7 +1632,13 @@ function lastUserText(payload) {
  * 解析器必须宽容，失败就退化成普通文本，绝不能让整轮请求报错。
  */
 const TOOL_PROMPT_BUDGET = 9000;   // 工具清单正文预算（字符）
-const HISTORY_BUDGET = 12000;      // 全量历史预算（字符）
+const HISTORY_BUDGET = 32000;      // 全量历史预算（字符）：agent 一轮工具循环就能顶到上万，12000 会把上下文砍掉
+// 豆包默认「每轮独立发全量、不复用服务端会话」。
+// 原因是 key 取自首条 user 消息的哈希：两段不同对话只要开场白一样（"帮我看看这个项目"），
+// 就会接到同一个豆包会话里，上下文互相串；而复用会话时又只发「最后一条 assistant 之后」的增量，
+// 工具循环那一轮增量里可能只有工具返回、没有用户问题 —— 豆包看到的就是「没说清要干什么」。
+// 关掉复用后每轮都是干净的 <系统设定>+<工具协议>+<对话记录>，代价是慢一点、额度多一点。
+const DOUBAO_REUSE = process.env.WB_DOUBAO_REUSE === '1';
 
 function contentText(c) {
   if (typeof c === 'string') return c;
@@ -1041,9 +1731,12 @@ function dialogBlock(msgs) {
   return out.join('\n\n');
 }
 
-function buildDoubaoPrompt(payload) {
+function buildDoubaoPrompt(payload, opts = {}) {
   const msgs = Array.isArray(payload?.messages) ? payload.messages : [];
-  const specs = toolSpecs(payload);
+  // tool_choice:'none' 时客户端明确说这轮不要工具：系统设定和历史照样要给，
+  // 只是不附工具协议。以前这里整段跳过，只发最后一句 user —— 豆包连「你是谁、
+  // 前面聊了什么」都不知道，表现就是「识别不到我说的话」。
+  const specs = opts.noTools ? [] : toolSpecs(payload);
   const tc = payload?.tool_choice;
   const forced = tc && typeof tc === 'object' && tc.function?.name ? String(tc.function.name) : '';
 
@@ -1055,6 +1748,10 @@ function buildDoubaoPrompt(payload) {
   const proto = toolProtocol(specs, { forced });
 
   // 全量：系统设定 + 工具协议 + 最近的历史（从新往旧填，超预算就停）
+  // 先给「设定 + 协议」留出位置，剩下才是历史 —— 否则三块各自封顶、加起来能到 6 万字符，
+  // 一次塞进网页输入框容易被上游判超长（表现是 STREAM_ERROR 或直接空回）。
+  const headLen = Math.min(sys.length, 24000) + proto.length + 64;
+  const histBudget = Math.max(4000, Math.min(HISTORY_BUDGET, 58000 - headLen));
   const history = [];
   let hUsed = 0;
   for (const m of msgs) {
@@ -1065,12 +1762,14 @@ function buildDoubaoPrompt(payload) {
   }
   const kept = [];
   for (let i = history.length - 1; i >= 0; i -= 1) {
-    if (hUsed + history[i].block.length > HISTORY_BUDGET) break;
+    if (hUsed + history[i].block.length > histBudget) break;
     hUsed += history[i].block.length + 2;
     kept.unshift(history[i].block);
   }
   const full = [
-    sys ? `<系统设定>\n${sys.slice(0, 6000)}\n</系统设定>` : '',
+    // WorkBuddy 的系统提示动辄上万字符（身份、工具规则、目录、约束都在里面），
+    // 截到 6000 等于把它后面的规则整段丢掉。
+    sys ? `<系统设定>\n${sys.slice(0, 24000)}\n</系统设定>` : '',
     proto ? `<工具协议>\n${proto}</工具协议>` : '',
     kept.length ? `<对话记录>\n${kept.join('\n\n')}\n</对话记录>` : '',
   ].filter(Boolean).join('\n\n');
@@ -1083,12 +1782,14 @@ function buildDoubaoPrompt(payload) {
   }
   const deltaMsgs = msgs.slice(start).filter((m) => m?.role !== 'system' && m?.role !== 'developer');
   const compactProto = toolProtocol(specs, { compact: true, forced });
-  const delta = [
-    compactProto ? `<工具协议>\n${compactProto}</工具协议>` : '',
-    dialogBlock(deltaMsgs),
-  ].filter(Boolean).join('\n\n');
+  const deltaBody = dialogBlock(deltaMsgs);
+  // 增量里必须有「人说的话」：工具循环那一轮只有 [工具 … 返回]，光凭它豆包不知道要干什么，
+  // 所以这种时候退回全量，宁可多花 token 也不让它空转。
+  const hasUser = /(^|\n)user: /.test(deltaBody);
+  const delta = [compactProto ? `<工具协议>\n${compactProto}</工具协议>` : '', deltaBody]
+    .filter(Boolean).join('\n\n');
 
-  return { full, delta: delta || full, hasTools: specs.length > 0 };
+  return { full, delta: hasUser && delta ? delta : full, hasTools: specs.length > 0 };
 }
 
 function tryJson(s) {
@@ -1251,7 +1952,7 @@ async function handleCompletions(req, res, rawBody) {
   const wantsStream = payload.stream === true;
   // 未登录 OrcaTerm 时上游是静默空流（200 无内容），会被误判成"空内容/模型故障"。
   // 这里提前拦下，给出明确提示，避免用户以为是模型坏了。
-  if (wantsOrca(payload, requested) && !orcaLoggedIn()) {
+  if (wantsOrca(payload, requested) && channelWouldBeUsed(requested, 'orcaterm') && !orcaLoggedIn()) {
     const failed = authFailed('orcaterm');
     log('WARN', `拦截 OrcaTerm 请求：${failed ? '登录态已失效' : '未登录'}`);
     const message = failed ? failed.message : ORCA_LOGIN_HINT;
@@ -1261,14 +1962,14 @@ async function handleCompletions(req, res, rawBody) {
     // 失效和「从没登过」是两回事：前者该点「重新登录」，后者该点「扫码登录」。
     return openAiError(res, 401, message, 'orcaterm_not_logged_in');
   }
-  if (wantsDoubao(payload, requested) && !doubaoLoggedIn()) {
+  if (wantsDoubao(payload, requested) && channelWouldBeUsed(requested, 'doubao') && !doubaoLoggedIn()) {
     log('WARN', '拦截豆包请求：未登录');
     recordError({
       channel: 'doubao', source: '豆包', model: requested || 'auto', status: 401, message: DOUBAO_LOGIN_HINT,
     });
     return openAiError(res, 401, DOUBAO_LOGIN_HINT, 'doubao_not_logged_in');
   }
-  if (wantsAntigravity(payload, requested) && !antigravityLoggedIn()) {
+  if (wantsAntigravity(payload, requested) && channelWouldBeUsed(requested, 'antigravity') && !antigravityLoggedIn()) {
     const failed = authFailed('antigravity');
     // 「账号地区不开放」和「凭据过期」是两件事：前者重新登录一点用都没有。
     // 返回码和 type 分开，客户端/用户才不会又去扫一遍码。
@@ -1289,11 +1990,29 @@ async function handleCompletions(req, res, rawBody) {
       regionBlocked ? 'antigravity_location_unsupported' : 'antigravity_not_logged_in',
     );
   }
+  // Loomy 的 token 是 14 天硬过期：请求前先续一次，别让用户正好撞在过期点上。
+  // 只在「这次真要发给 Loomy」时拦：点名 loomy/xxx，或者 auto 且队列里只剩 Loomy 这一家。
+  if (wantsLoomy(payload, requested) && channelWouldBeUsed(requested, 'loomy')) {
+    const ok = await ensureLoomySession();
+    if (!ok) {
+      const failed = authFailed('loomy');
+      const message = failed?.message || LOOMY_LOGIN_HINT;
+      log('WARN', `拦截 Loomy 请求：${failed ? '登录态失效' : '未登录'}`);
+      recordError({
+        channel: 'loomy', source: 'Loomy', model: requested || 'auto', status: 401, message,
+      });
+      return openAiError(res, 401, message, 'loomy_not_logged_in');
+    }
+  }
   const rawList = candidates(requested, payload.models);
   if (!rawList.length) {
-    const why = skippedEntries.length
-      ? `当前分组「${TIER}」下 ${skippedEntries.length} 个候选全部因缺 apiKey 被跳过。请到 http://127.0.0.1:${PORT}/providers 查看。`
-      : '网关队列为空，请检查 config.json 的 tiers';
+    // 别一律说「缺 apiKey」：点名了一个队列里没有的模型时，skippedEntries 是全局统计，
+    // 跟这次请求无关，照抄出来就是一句会误导人的话（Loomy 的条目其实在，只是没登录）。
+    const why = /^[\w-]+\//.test(requested) && requested.includes('/')
+      ? `网关队列里没有「${requested}」这一条：可能所属平台没登录、或这个模型不在当前分组「${TIER}」里。到 http://127.0.0.1:${PORT}/providers 查看。`
+      : skippedEntries.length
+        ? `当前分组「${TIER}」下 ${skippedEntries.length} 个候选全部因缺 apiKey 被跳过。请到 http://127.0.0.1:${PORT}/providers 查看。`
+        : '网关队列为空，请检查 config.json 的 tiers';
     recordError({
       channel: 'custom', source: '网关', model: requested || 'auto', status: 500, message: why,
     });
@@ -1329,11 +2048,12 @@ async function handleCompletions(req, res, rawBody) {
     const isOrca = entry.kind === 'orcaterm';
     const isDoubao = entry.kind === 'doubao';
     const isAg = entry.kind === 'antigravity';
+    const isLoomy = entry.kind === 'loomy';
     // OrcaTerm 是私有协议：请求体完全不同，且上游本身就是 SSE，响应要聚合成
     // OpenAI JSON 才能过 isEmptySuccess/classify/normalizeSuccess，所以强制非流式收集。
     const outBody = isOrca
       ? JSON.stringify(buildOrcaBody(payload, entry))
-      : JSON.stringify(clampBody(payload, entry));
+      : JSON.stringify(isLoomy ? loomyBody(clampBody(payload, entry)) : clampBody(payload, entry));
     const budgetLeft = TOTAL_BUDGET - (Date.now() - startedAt);
     const timeoutSec = i === 0
       ? entry.timeoutMs / 1000
@@ -1346,12 +2066,13 @@ async function handleCompletions(req, res, rawBody) {
         try {
           // 豆包网页版没有 function calling：客户端发的 tools 折成提示词协议，
           // 再把模型吐出的 JSON 解析回标准 tool_calls（Antigravity 走原生协议，不在这条路上）。
-          const useTools = isDoubao && payload?.tool_choice !== 'none';
-          const tp = useTools ? buildDoubaoPrompt(payload) : null;
+          // 不管 tool_choice 是什么都要走这条：只发最后一句 user 会丢掉系统设定和上文。
+          const noTools = payload?.tool_choice === 'none';
+          const tp = isDoubao ? buildDoubaoPrompt(payload, { noTools }) : null;
           const d = isAg
             ? await antigravityChat(payload, entry.model)
             : await doubaoChat(tp ? tp.delta : lastUserText(payload), entry.model, {
-              ...doubaoSessionCtx(payload), fullText: tp?.full || '',
+              ...doubaoSessionCtx(payload), fullText: tp?.full || '', reuse: DOUBAO_REUSE,
             });
           const calls = tp?.hasTools ? parseToolCalls(d.answer) : null;
           const message = calls
@@ -1552,19 +2273,73 @@ async function handleCompletions(req, res, rawBody) {
         'x-gateway-fallbacks': String(tried.length),
       });
       if (res.flushHeaders) res.flushHeaders();
-      if (r.first && r.first.length) res.write(r.first);
-      r.child.stdout.on('data', (d) => { if (!res.writableEnded) res.write(d); });
+      // 空闲守卫：上游很常见的失败形态是「响应头回来了、正文一个字不来」（Loomy 尤其明显），
+      // curl 只按总时长兜底，客户端就一直转圈，最后被自己判成「已取消」。
+      // 这里按字节算空闲：超过 IDLE_MS 没新数据就自己收尾，并写一帧错误说明原因。
+      const IDLE_MS = Math.max(3000, Number(process.env.WB_GATEWAY_IDLE_MS) || 15000);
+      // 首包单独放宽：思考型模型可能先憋十几秒再吐第一个字，按 15 秒掐会误杀；
+      // 一旦开始出字，15 秒无新增就是真卡住了。
+      // 注意：这里管的是「响应头已到、正文不来」，等响应头的上限在 streamOnce 的 waitHeads。
+      // Loomy 的 200 头通常和首字节同时到，但它会在长思考里出现几十秒静默，
+      // 所以首包与续流两档都单独放宽，避免「头到了又被自己的守卫掐死」。
+      const isLoomyIdle = entry.kind === 'loomy';
+      const HEAD_IDLE_MS = isLoomyIdle ? 180000 : Math.max(IDLE_MS * 3, 45000);
+      const SUSTAIN_IDLE_MS = isLoomyIdle ? 60000 : IDLE_MS;
+      let idleTimer = null;
+      let sawDone = false;
+      let closed = false;
+      let bytes = 0;
+      const shutdown = (note) => {
+        if (closed) return;
+        closed = true;
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        try { if (r.child && r.child.exitCode === null) r.child.kill('SIGKILL'); } catch {}
+        if (res.writableEnded || res.destroyed) return;
+        if (note) {
+          recordError({
+            channel: channelOf(entry), source: entry.pname, model: entry.model,
+            status: 0, message: note,
+          });
+          res.write('data: ' + JSON.stringify({
+            error: { message: note, type: 'gateway_stream_incomplete' },
+          }) + '\n\n');
+        }
+        // 客户端靠 [DONE] 判断「这一轮结束了」，缺了它有的 SDK 会一直挂着等下一帧
+        if (!sawDone) res.write('data: [DONE]\n\n');
+        res.end();
+      };
+      const arm = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        const wait = bytes ? SUSTAIN_IDLE_MS : HEAD_IDLE_MS;
+        idleTimer = setTimeout(
+          () => shutdown(`${entry.pname} 上游 ${Math.round(wait / 1000)} 秒没有新数据，本轮已收尾`
+            + (bytes ? `（已收到 ${bytes} 字节）` : '（一帧正文都没收到）')),
+          wait,
+        );
+        if (idleTimer.unref) idleTimer.unref();
+      };
+      const pump = (d) => {
+        if (closed || res.writableEnded) return;
+        bytes += d.length;
+        if (d.includes('[DONE]')) sawDone = true;
+        arm();
+        res.write(d);
+      };
+      arm();
+      if (r.first && r.first.length) pump(r.first);
+      r.child.stdout.on('data', pump);
       r.child.on('close', (code) => {
         // 非 0 退出 = 上游在流里断了：客户端看到的是「说到一半停住」，得留个记录。
-        if (code !== 0 && code !== null && !res.writableEnded) {
+        const broken = code !== 0 && code !== null;
+        if (broken) {
           recordError({
             channel: channelOf(entry), source: entry.pname, model: entry.model,
             status: 0, message: `回答中断（上游连接退出码 ${code}）`,
           });
         }
-        if (!res.writableEnded) res.end();
+        shutdown(broken ? `上游连接中途断开（退出码 ${code}），回答可能不完整` : '');
       });
-      req.on('close', () => { try { r.child.kill('SIGKILL'); } catch {} });
+      req.on('close', () => shutdown(''));
       return;
     }
 
@@ -1664,6 +2439,16 @@ function handleModels(res) {
       m.name = (e.model === 'auto' ? 'Antigravity 自动轮换' : 'Antigravity · ' + e.model)
         + (agOk ? '' : (agFailed ? '（不可用）' : '（未登录）'));
     }
+    if (e.pname === 'loomy') {
+      const lmFailed = authFailed('loomy');
+      const lmOk = loomyLoggedIn();
+      m.available = lmOk;
+      m.status = lmOk ? 'ok' : (lmFailed ? 'expired' : 'not_logged_in');
+      m.hint = lmOk ? undefined : (lmFailed ? lmFailed.message : LOOMY_LOGIN_HINT);
+      const label = CFG.loomy?.labels?.[e.model] || e.model;
+      m.name = (e.model === 'auto' ? 'Loomy 自动轮换' : 'Loomy · ' + label)
+        + (lmOk ? '' : (lmFailed ? '（登录失效）' : '（未登录）'));
+    }
     return m;
   });
   data.unshift({ id: 'auto', object: 'model', created: 0, owned_by: 'wb-free-auto' });
@@ -1698,6 +2483,14 @@ function handleHealth(res) {
       loggedIn: antigravityLoggedIn(),
       ...(agFailed ? { expired: true, error: agFailed.message } : {}),
       hint: agFailed ? agFailed.message : (antigravityLoggedIn() ? undefined : ANTIGRAVITY_LOGIN_HINT),
+    },
+    loomy: {
+      loggedIn: loomyLoggedIn(),
+      accounts: loomyAccounts().length,
+      phone: loomyMaskPhone(loomyActiveAccount()?.phone || ''),
+      daysLeft: loomyDaysLeft(loomyActiveAccount()),
+      ...(authFailed('loomy') ? { expired: true, error: authFailed('loomy').message } : {}),
+      hint: loomyLoggedIn() ? undefined : LOOMY_LOGIN_HINT,
     },
     tier: TIER, tiersAvailable: Object.keys(TIERS),
     queueSize: QUEUE.length,
@@ -1815,6 +2608,35 @@ function providerStats(name) {
   return { ok, fail, cooling, active, cooldownLeftMs };
 }
 
+// 质量档位：high（高质量）> standard（标准）> all（全部）。
+// 档内位置越靠前越强，所以位次 = 档序 * 1000 + 档内下标；
+// 池子三档之后跟着各平台自己的分组（orcaterm / doubao / antigravity / loomy），
+// 一个分组都没进的自定义渠道排最后。
+const QUALITY_TIERS = ['high', 'standard', 'all'];
+const QUALITY_NONE = 999999;
+
+function qualityTierOrder() {
+  const rest = Object.keys(TIERS).filter((key) => !QUALITY_TIERS.includes(key));
+  return [...QUALITY_TIERS, ...rest];
+}
+
+function providerQuality(name) {
+  let tier = null;
+  let rank = QUALITY_NONE;
+  qualityTierOrder().forEach((key, idx) => {
+    const list = TIERS[key];
+    if (!Array.isArray(list)) return;
+    const at = list.findIndex((entry) => typeof entry === 'string' && entry.startsWith(`${name}::`));
+    if (at < 0) return;
+    const cur = idx * 1000 + at;
+    if (cur < rank) {
+      rank = cur;
+      tier = key;
+    }
+  });
+  return { tier, rank };
+}
+
 function adminState() {
   const list = Object.entries(PROVIDERS).map(([name, p]) => {
     const cat = ADMIN_CATALOG[name] || {};
@@ -1839,11 +2661,15 @@ function adminState() {
       modelLabels: p.modelNames || {},
       inTier: providerStats(name),
       stats: { ok: providerStats(name).ok, fail: providerStats(name).fail },
+      quality: providerQuality(name),
     };
   });
-  // 缺 key 的排前面：那才是需要动手的
-  list.sort((a, b) => (a.keyPresent - b.keyPresent)
+  // 已配置的排前面（能直接用的那几家），同组内按质量：高质量档 → 标准档 → 全部档，
+  // 档内顺序照配置里写的来；没进任何档的自定义渠道压在最后，同档再按名称。
+  list.sort((a, b) =>
+    (Number(b.keyPresent || b.allowNoKey) - Number(a.keyPresent || a.allowNoKey))
     || (a.disabled - b.disabled)
+    || (a.quality.rank - b.quality.rank)
     || a.name.localeCompare(b.name));
   return {
     ok: true,
@@ -1857,6 +2683,15 @@ function adminState() {
       expired: Boolean(authFailed('orcaterm')),
       error: authFailed('orcaterm')?.message || '',
       uin: PROVIDERS.orcaterm?.uin || '',
+      activeId: CFG.orcaterm?.activeId || '',
+      accounts: orcaAccounts().map((a) => ({
+        id: a.id,
+        uin: a.uin || '',
+        label: a.label || '',
+        addedAt: a.addedAt || 0,
+        active: a.id === CFG.orcaterm?.activeId,
+        alive: orcaAccountAlive(a),
+      })),
       // 腾讯云不提供额度查询接口，只能给「这个渠道调了多少次 / 最近延迟」当用量参考
       stats: providerStats('orcaterm'),
     },
@@ -1867,8 +2702,20 @@ function adminState() {
       catalogAt: CFG.doubao?.catalog?.at || 0,
       autoCheckin: CFG.doubao?.autoCheckin !== false,
       credential: doubaoLoggedIn(),
-      checkedToday: CFG.doubao?.checkin?.date === new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
-      lastCheckin: CFG.doubao?.checkin?.result || '',
+      activeId: CFG.doubao?.activeId || '',
+      // 每个账号一份签到态：面板按卡片显示「今日已签 / 可领 N 额度」
+      accounts: doubaoAccounts().map((a) => {
+        const ck = CFG.doubao?.checkins?.[a.id] || null;
+        return {
+          id: a.id,
+          label: a.label || '豆包账号',
+          addedAt: Number(a.addedAt || 0),
+          active: a.id === CFG.doubao?.activeId,
+          dead: !doubaoAccountAlive(a),
+          checkin: ck,
+          checkedToday: ck?.date === doubaoBeijingToday(),
+        };
+      }),
     },
     antigravity: {
       models: rotateOf('antigravity'),
@@ -1880,6 +2727,40 @@ function adminState() {
       labels: CFG.antigravity?.labels || {},
       updatedAt: CFG.antigravity?.quota?.updatedAt || 0,
     },
+    loomy: (() => {
+      const accounts = loomyAccounts();
+      const active = loomyActiveAccount();
+      return {
+        activeId: CFG.loomy?.activeId || '',
+        accounts: accounts.map((a) => ({
+          id: a.id,
+          phone: loomyMaskPhone(a.phone),
+          userid: a.userid || '',
+          expireAt: Number(a.expireAt || 0),
+          daysLeft: loomyDaysLeft(a),
+          addedAt: Number(a.addedAt || 0),
+          active: a.id === CFG.loomy?.activeId,
+          dead: !loomyAccountAlive(a),
+          selected: Array.isArray(a.selected) ? a.selected : [],
+          quota: a.id === CFG.loomy?.activeId ? (CFG.loomy?.quota || null) : (a.quota || null),
+        })),
+        // 面板的模型勾选：catalog 是该账号能用的全部模型，models 是已勾选的
+        catalog: Array.isArray(active?.available) ? active.available : [],
+        models: rotateOf('loomy'),
+        labels: CFG.loomy?.labels || {},
+        credential: loomyLoggedIn(),
+        expired: Boolean(authFailed('loomy')),
+        error: authFailed('loomy')?.message || '',
+        phone: loomyMaskPhone(active?.phone || ''),
+        userid: active?.userid || '',
+        expireAt: Number(active?.expireAt || 0),
+        daysLeft: loomyDaysLeft(active),
+        quota: CFG.loomy?.quota || null,
+        version: LOOMY_VERSION,
+        // 签到态由「服务端 summary + 本机记录」拼出来，面板只读这一份
+        checkin: checkinState(CFG.loomy?.quota),
+      };
+    })(),
     // 「哪些模型写进 WorkBuddy」的开关：前端三个面板都读这一份
     inject: CFG.inject || {},
     queueSize: QUEUE.length,
@@ -1959,7 +2840,9 @@ async function adminTest(name, modelHint) {
     max_tokens: isOrca ? 64 : (entry.limits?.minOut || 64),
   };
   // OrcaTerm 是私有协议：请求体要翻译，上游 SSE 响应要聚合成 OpenAI JSON。
-  const bodyStr = isOrca ? JSON.stringify(buildOrcaBody(payload, entry)) : JSON.stringify(payload);
+  const bodyStr = isOrca
+    ? JSON.stringify(buildOrcaBody(payload, entry))
+    : JSON.stringify(entry.kind === 'loomy' ? loomyBody(payload) : payload);
   const r = await requestOnce(entry, bodyStr, Math.ceil(entry.timeoutMs / 1000) + 5);
   let rBody = r.body;
   if (isOrca && r.code === 200) {
@@ -2178,6 +3061,31 @@ async function handleAdminApi(req, res, route) {
       log('INFO', `OrcaTerm 模型列表已更新：${models.join(', ')}`);
       return sendJson(res, 200, { ok: true, models, injectSystem: CFG.orcaterm.injectSystem || '' });
     }
+    // ── OrcaTerm 多账号：扫过的号都存在 accounts[]，同一时间只启用一个 ──────────
+    if (route === '/admin/api/orcaterm/accounts/active') {
+      const id = String(body.id || '');
+      const account = orcaAccounts().find((a) => a.id === id);
+      if (!account) throw new Error('没有这个 OrcaTerm 账号');
+      CFG.orcaterm.activeId = id;
+      orcaSyncProvider();
+      saveConfig();
+      reloadConfig({ keepTier: true });
+      log('INFO', `OrcaTerm 已切换启用账号：${account.label || account.uin || id}`);
+      return sendJson(res, 200, { ok: true, activeId: id, credential: orcaLoggedIn() });
+    }
+    if (route === '/admin/api/orcaterm/accounts/remove') {
+      const id = String(body.id || '');
+      const list = orcaAccounts();
+      const index = list.findIndex((a) => a.id === id);
+      if (index === -1) throw new Error('没有这个 OrcaTerm 账号');
+      list.splice(index, 1);
+      if (CFG.orcaterm.activeId === id) CFG.orcaterm.activeId = list[0]?.id || '';
+      orcaSyncProvider();
+      saveConfig();
+      reloadConfig({ keepTier: true });
+      log('INFO', `OrcaTerm 已移除账号 ${id}`);
+      return sendJson(res, 200, { ok: true, activeId: CFG.orcaterm.activeId || '' });
+    }
     if (route === '/admin/api/doubao/login') {
       // 已在登录状态也强制重新拉窗口：重新登录要能换账号。
       try { rmSync(DOUBAO_STATUS_PATH, { force: true }); } catch {}
@@ -2219,8 +3127,39 @@ async function handleAdminApi(req, res, route) {
       });
     }
     if (route === '/admin/api/doubao/checkin') {
-      const r = await doubaoCheckin(body.force === true);
+      // 不传 accountId 就签启用中的那个；force 只作用于指定账号
+      const r = await doubaoCheckin(body.force === true, String(body.accountId || ''));
       return sendJson(res, 200, { ok: true, ...r });
+    }
+    if (route === '/admin/api/doubao/accounts/active') {
+      const id = String(body.id || '');
+      if (!doubaoAccounts().some((a) => a.id === id)) throw new Error('没有这个豆包账号');
+      CFG.doubao.activeId = id;
+      doubaoSyncProvider();
+      saveConfig();
+      reloadConfig({ keepTier: true });
+      log('INFO', `豆包已切换启用账号：${doubaoActiveAccount()?.label || id}`);
+      return sendJson(res, 200, { ok: true, activeId: id, credential: doubaoLoggedIn() });
+    }
+    if (route === '/admin/api/doubao/accounts/remove') {
+      const id = String(body.id || '');
+      const list = doubaoAccounts();
+      const index = list.findIndex((a) => a.id === id);
+      if (index === -1) throw new Error('没有这个豆包账号');
+      list.splice(index, 1);
+      if (CFG.doubao.checkins) delete CFG.doubao.checkins[id];
+      if (CFG.doubao.activeId === id) CFG.doubao.activeId = list[0]?.id || '';
+      doubaoSyncProvider();
+      saveConfig();
+      reloadConfig({ keepTier: true });
+      return sendJson(res, 200, { ok: true, activeId: CFG.doubao.activeId || '' });
+    }
+    if (route === '/admin/api/doubao/autoCheckin') {
+      CFG.doubao = CFG.doubao || {};
+      CFG.doubao.autoCheckin = body.enabled !== false;
+      saveConfig();
+      log('INFO', `豆包自动签到：${CFG.doubao.autoCheckin ? '开' : '关'}`);
+      return sendJson(res, 200, { ok: true, autoCheckin: CFG.doubao.autoCheckin });
     }
     if (route === '/admin/api/doubao') {
       const models = Array.isArray(body.models)
@@ -2246,9 +3185,13 @@ async function handleAdminApi(req, res, route) {
     // 具体落盘由 app 端的 Rust 侧执行（它才持有 ~/.workbuddy/models.json 的写逻辑）。
     if (route === '/admin/api/inject') {
       const provider = String(body.provider || '').trim();
-      if (!['orcaterm', 'doubao', 'antigravity'].includes(provider)) throw new Error('未知平台：' + provider);
+      if (!['orcaterm', 'doubao', 'antigravity', 'loomy', 'any'].includes(provider)) throw new Error('未知平台：' + provider);
       const cur = CFG.inject[provider] || { enabled: false, rotate: [], inject: ['auto'] };
       const next = { ...cur };
+      // Any 没有「轮换清单」这个概念（它的候选来自 tier 队列），别让 rotate 变成 undefined：
+      // 下面打日志要读 next.rotate.length
+      if (!Array.isArray(next.rotate)) next.rotate = [];
+      if (!Array.isArray(next.inject) || !next.inject.length) next.inject = ['auto'];
       if (body.enabled !== undefined) next.enabled = Boolean(body.enabled);
       if (Array.isArray(body.rotate)) {
         next.rotate = body.rotate.map((m) => String(m).trim()).filter(Boolean);
@@ -2263,6 +3206,7 @@ async function handleAdminApi(req, res, route) {
       if (provider === 'orcaterm') { CFG.orcaterm = CFG.orcaterm || {}; CFG.orcaterm.models = next.rotate; }
       if (provider === 'doubao') { CFG.doubao = CFG.doubao || {}; CFG.doubao.models = next.rotate; }
       if (provider === 'antigravity') { CFG.antigravity = CFG.antigravity || {}; CFG.antigravity.models = next.rotate; }
+      if (provider === 'loomy') { CFG.loomy = CFG.loomy || {}; CFG.loomy.models = next.rotate; }
       saveConfig();
       reloadConfig({ keepTier: true });
       log('INFO', `注入开关 ${provider}：enabled=${next.enabled} rotate=${next.rotate.length} inject=${next.inject.join(',')}`);
@@ -2331,6 +3275,235 @@ async function handleAdminApi(req, res, route) {
       log('INFO', `Antigravity 模型列表已更新：${models.join(', ')}`);
       return sendJson(res, 200, { ok: true, models });
     }
+
+    // ── Loomy：网页登录（浏览器里收短信验证码）＋ 多账号 ────────────────────
+    // 登录页由网关自己发（/loomy/login），页面里走讯飞账号服务的短信接口。
+    // 不用官方网页登录的 cookie：那个 cookie 不是桌面模型网关认的 Bearer。
+    if (route === '/admin/api/loomy/login') {
+      const ticket = loomyNewTicket();
+      const url = `http://127.0.0.1:${PORT}/loomy/login?t=${ticket}`;
+      const opened = openInBrowser(url);
+      LOOMY_LOGIN_STATE = { state: 'waiting', message: '等待网页登录…', phone: '', at: Date.now() };
+      log('INFO', `Loomy 网页登录已打开${opened ? '' : '（没能唤起浏览器）'}：${url.replace(/t=[0-9a-f]+/, 't=***')}`);
+      return sendJson(res, 200, {
+        ok: true,
+        started: true,
+        url,
+        opened,
+        message: opened ? '浏览器已打开登录页，请在网页里完成登录' : '没能自动打开浏览器，请手动打开下面的地址',
+      });
+    }
+    if (route === '/admin/api/loomy/sms/send') {
+      loomyCheckTicket(body.ticket);
+      const got = loomySendSms(body.phone, { proxy: resolveProxy(CFG.providers.loomy?.proxy) });
+      log('INFO', `Loomy 验证码已发送 phone=${loomyMaskPhone(got.phone)}`);
+      return sendJson(res, 200, { ok: true, msgid: got.msgid, phone: got.phone, expire: got.expire });
+    }
+    if (route === '/admin/api/loomy/sms/verify') {
+      loomyCheckTicket(body.ticket);
+      const proxy = resolveProxy(CFG.providers.loomy?.proxy);
+      const got = loomyLoginSms(body.phone, body.code, body.msgid, { proxy });
+      const info = loomyBaseInfo(got.session, { proxy });
+      const phone = info?.phone || got.phone || String(body.phone || '');
+      const accounts = loomyAccounts();
+      let account = accounts.find((a) => a.phone === phone) || null;
+      const replaced = Boolean(account);
+      if (!account) {
+        account = {
+          id: 'lm_' + crypto.randomUUID().slice(0, 8),
+          phone,
+          userid: '',
+          session: '',
+          expireAt: 0,
+          addedAt: Math.floor(Date.now() / 1000),
+          selected: [],
+          available: [],
+          quota: null,
+        };
+        accounts.push(account);
+      }
+      account.session = got.session;
+      account.expireAt = got.expireAt;
+      account.userid = info?.userid || got.userid || account.userid || '';
+      let modelCount = Array.isArray(account.available) ? account.available.length : 0;
+      try {
+        const list = loomyFetchModels(got.session, { proxy });
+        account.available = list;
+        account.selected = list.map((m) => m.id);
+        modelCount = list.length;
+        const labels = {};
+        for (const m of list) labels[m.id] = m.name;
+        CFG.loomy.labels = labels;
+      } catch (e) {
+        log('WARN', `Loomy 模型清单拉取失败：${e.message}`);
+      }
+      try {
+        account.quota = loomyFetchQuota(got.session, { proxy });
+      } catch {}
+      // 第一个账号自动启用；重新登录的正是启用中的号时要刷新镜像
+      if (!CFG.loomy.activeId || CFG.loomy.activeId === account.id) loomySetActive(account.id);
+      else {
+        saveConfig();
+        reloadConfig({ keepTier: true });
+      }
+      LOOMY_LOGIN_TICKETS.delete(String(body.ticket));
+      // 换到新 session：把这家所有候选的冷却和「已失效」标记清掉。
+      // 不清的话，刚重登完还要干等上一轮的 30 分钟冷却，表现就是「明明重登了还是不能用」。
+      for (const [k, s] of state) {
+        if (k.startsWith('loomy::')) { s.cooldownUntil = 0; s.fail = 0; s.lastError = ''; }
+      }
+      if (AUTH_FAILED.delete('loomy')) saveAuthFailed();
+      LOOMY_LOGIN_STATE = { state: 'success', message: '登录成功', phone: loomyMaskPhone(phone), at: Date.now() };
+      log('INFO', `Loomy 网页登录成功 phone=${loomyMaskPhone(phone)} 模型 ${modelCount} 个`
+        + `${replaced ? '（更新已有账号）' : '（新账号）'}`);
+      return sendJson(res, 200, {
+        ok: true,
+        credential: true,
+        phone: loomyMaskPhone(phone),
+        replaced,
+        accountId: account.id,
+        models: modelCount,
+        quota: account.quota || null,
+      });
+    }
+    if (route === '/admin/api/loomy/loginStatus') {
+      return sendJson(res, 200, {
+        ok: true,
+        state: LOOMY_LOGIN_STATE.state,
+        message: LOOMY_LOGIN_STATE.message,
+        credential: loomyLoggedIn(),
+        accounts: loomyAccounts().length,
+        activeId: CFG.loomy?.activeId || '',
+        phone: loomyMaskPhone(loomyActiveAccount()?.phone || ''),
+        ...(authFailed('loomy') ? { expired: true, error: authFailed('loomy').message } : {}),
+      });
+    }
+    if (route === '/admin/api/loomy/quota') {
+      const account = loomyActiveAccount();
+      if (!account || !loomyLoggedIn()) throw new Error(LOOMY_LOGIN_HINT);
+      const fresh = CFG.loomy?.quota && Date.now() / 1000 - Number(CFG.loomy.quota.updatedAt || 0) < 60;
+      if (!fresh || body.force === true) {
+        const quota = loomyFetchQuota(account.session, { proxy: resolveProxy(PROVIDERS.loomy?.proxy) });
+        account.quota = quota;
+        CFG.loomy.quota = quota;
+        saveConfig();
+        reloadConfig({ keepTier: true });
+      }
+      return sendJson(res, 200, { ok: true, ...(CFG.loomy?.quota || {}) });
+    }
+    // 积分与每日签到：走 workspace 域名，和模型网关是两套接口、同一份 session
+    if (route === '/admin/api/loomy/points') {
+      const account = loomyActiveAccount();
+      if (!account || !loomyLoggedIn()) throw new Error(LOOMY_LOGIN_HINT);
+      let points;
+      try {
+        points = loomyFetchPoints(account);
+      } catch (e) {
+        // summary 顺带能验证 session 是否真的还能用（模型接口挂起时这里仍通）
+        return sendJson(res, 200, { ok: false, error: e.message, code: e.code || '' });
+      }
+      account.quota = points;
+      CFG.loomy.quota = points;
+      saveConfig();
+      return sendJson(res, 200, { ok: true, points, checkin: checkinState(points) });
+    }
+    if (route === '/admin/api/loomy/checkin') {
+      const account = loomyActiveAccount();
+      if (!account || !loomyLoggedIn()) throw new Error(LOOMY_LOGIN_HINT);
+      try {
+        const r = loomyCheckin(account, { verificationId: String(body.verificationId || '') });
+        if (r.points) {
+          account.quota = r.points;
+          CFG.loomy.quota = r.points;
+        }
+        CFG.loomy.checkin = {
+          date: r.businessDate || loomyBeijingToday(),
+          result: r.ok ? (r.already ? 'already' : 'ok') : 'failed',
+          message: r.message, amount: r.amount || 0, at: Date.now(),
+        };
+        saveConfig();
+        log('INFO', `Loomy 签到：${r.message}（${loomyMaskPhone(account.phone)}）`);
+        return sendJson(res, 200, { ok: true, ...r, checkin: r.points ? checkinState(r.points) : null });
+      } catch (e) {
+        if (e.challenge) {
+          // 交给面板弹 GeeTest：验完带上 verificationId 再调一次本接口
+          const q = new URLSearchParams({
+            captchaId: e.challenge.captchaId || '',
+            verificationId: e.challenge.verificationId || '',
+          });
+          log('INFO', `Loomy 签到需要安全验证（${loomyMaskPhone(account.phone)}）`);
+          return sendJson(res, 200, {
+            ok: false,
+            needVerify: true,
+            challenge: e.challenge,
+            verifyUrl: `http://127.0.0.1:${PORT}/loomy/verify?${q}`,
+            message: '领取积分需要安全验证',
+          });
+        }
+        CFG.loomy.checkin = { date: loomyBeijingToday(), result: 'failed', message: e.message, at: Date.now() };
+        saveConfig();
+        log('WARN', `Loomy 签到失败：${e.message}`);
+        return sendJson(res, 200, { ok: false, error: e.message, code: e.code || '' });
+      }
+    }
+    if (route === '/admin/api/loomy/autoCheckin') {
+      CFG.loomy = CFG.loomy || {};
+      CFG.loomy.autoCheckin = body.enabled !== false;
+      saveConfig();
+      log('INFO', `Loomy 自动签到：${CFG.loomy.autoCheckin ? '开' : '关'}`);
+      return sendJson(res, 200, { ok: true, autoCheckin: CFG.loomy.autoCheckin });
+    }
+    if (route === '/admin/api/loomy/accounts/active') {
+      const id = String(body.id || '');
+      if (!loomyAccounts().some((a) => a.id === id)) throw new Error('没有这个账号');
+      const account = loomySetActive(id);
+      log('INFO', `Loomy 已切换启用账号：${loomyMaskPhone(account?.phone)}`);
+      return sendJson(res, 200, { ok: true, activeId: id, credential: loomyLoggedIn() });
+    }
+    if (route === '/admin/api/loomy/accounts/remove') {
+      const id = String(body.id || '');
+      const list = loomyAccounts();
+      const index = list.findIndex((a) => a.id === id);
+      if (index === -1) throw new Error('没有这个账号');
+      const [gone] = list.splice(index, 1);
+      if (CFG.loomy.activeId === id) loomySetActive(list[0]?.id || '');
+      else {
+        saveConfig();
+        reloadConfig({ keepTier: true });
+      }
+      log('INFO', `Loomy 已移除账号：${loomyMaskPhone(gone?.phone)}`);
+      return sendJson(res, 200, { ok: true, activeId: CFG.loomy.activeId || '' });
+    }
+    if (route === '/admin/api/loomy/logout') {
+      // 退出 = 移除启用中的账号（多账号下「退出登录」只针对当前这个号）
+      const active = loomyActiveAccount();
+      if (active) {
+        const list = loomyAccounts().filter((a) => a.id !== active.id);
+        CFG.loomy.accounts = list;
+        loomySetActive(list[0]?.id || '');
+        log('INFO', `Loomy 已退出并移除账号：${loomyMaskPhone(active.phone)}`);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+    if (route === '/admin/api/loomy') {
+      // 手动勾选要注入的模型（每个账号各存一份；这里改的是启用中的账号）
+      const models = Array.isArray(body.models)
+        ? body.models.map((m) => String(m).trim()).filter(Boolean)
+        : String(body.models || '').split(/[\n,|]+/).map((m) => m.trim()).filter(Boolean);
+      if (!models.length) throw new Error('至少选一个模型；不想用可以关掉「启用」开关');
+      const account = loomyActiveAccount();
+      if (!account) throw new Error(LOOMY_LOGIN_HINT);
+      const all = (account.available || []).map((m) => m.id);
+      const unknown = models.filter((m) => all.length && !all.includes(m));
+      if (unknown.length) throw new Error('这个账号没有这些模型：' + unknown.join('、'));
+      account.selected = models;
+      CFG.loomy = { ...(CFG.loomy || {}), models };
+      CFG.inject.loomy = { ...(CFG.inject.loomy || {}), rotate: models };
+      saveConfig();
+      reloadConfig({ keepTier: true });
+      log('INFO', `Loomy 模型勾选已更新：${models.join(', ')}`);
+      return sendJson(res, 200, { ok: true, models });
+    }
     // 老进程跑新界面时最典型的现象：新增接口一律 404。日志里留下接口名便于定位。
     log('WARN', `未知面板接口：${route}（当前脚本版本 ${BUNDLE_VERSION || '未知'}）`);
     return sendJson(res, 404, { ok: false, error: `未知接口 ${route}`, version: BUNDLE_VERSION });
@@ -2345,6 +3518,30 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
   // 配置可能刚被 app/登录器改过（见 ensureFreshConfig 注释），先对齐再用。
   ensureFreshConfig();
+
+  if (req.method === 'GET' && url.pathname === '/loomy/login') {
+    // 登录页每次现读：改完 HTML 刷新即可
+    try {
+      const html = readFileSync(path.join(DIR, 'loomy-login.html'), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(html);
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('登录页文件缺失：' + e.message);
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/loomy/verify') {
+    // 签到风控的人机验证页：参数走 query（captchaId / verificationId），页面自己回传结果
+    try {
+      const html = readFileSync(path.join(DIR, 'loomy-verify.html'), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(html);
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('验证页文件缺失：' + e.message);
+    }
+  }
 
   if (url.pathname === '/admin' || url.pathname === '/admin/') {
     // 面板本体每次现读，改完 HTML 刷新即可，不必重启
@@ -2417,6 +3614,7 @@ server.listen(PORT, BIND, () => {
   log('INFO', `初始顺序: ${candidates('auto').slice(0, 6).map((e) => e.raw).join(' → ')}`);
   if (existsSync(LOG_FILE)) log('DEBUG', '日志文件就绪');
   startAutoCheckin();
+  startLoomyAutoCheckin();
 });
 
 const dropPid = () => { try { rmSync(path.join(DIR, '.gateway.pid'), { force: true }); } catch {} };

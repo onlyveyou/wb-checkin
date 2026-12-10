@@ -16,11 +16,17 @@ fn endpoint() -> String {
     format!("http://127.0.0.1:{PORT}/admin/api")
 }
 
-/// 只放这五条：状态、一键登录、登录进度、模型配置、连通测试。别的路径一律拒绝。
+/// 只放这几条：状态、一键登录、登录进度、模型配置、账号切换、连通测试。别的路径一律拒绝。
 fn allowed(path: &str) -> bool {
     matches!(
         path,
-        "/state" | "/orcaterm/login" | "/orcaterm/loginStatus" | "/orcaterm" | "/test"
+        "/state"
+            | "/orcaterm/login"
+            | "/orcaterm/loginStatus"
+            | "/orcaterm"
+            | "/orcaterm/accounts/active"
+            | "/orcaterm/accounts/remove"
+            | "/test"
     )
 }
 
@@ -73,6 +79,9 @@ pub async fn state() -> Value {
                 "expired": orca.get("expired").and_then(Value::as_bool).unwrap_or(false),
                 "error": orca.get("error").and_then(Value::as_str).unwrap_or(""),
                 "uin": orca.get("uin").and_then(Value::as_str).unwrap_or(""),
+                // 多账号：扫过的号都在 accounts[]，同一时间只有一个 activeId 生效
+                "activeId": orca.get("activeId").and_then(Value::as_str).unwrap_or(""),
+                "accounts": orca.get("accounts").cloned().unwrap_or(json!([])),
                 "models": orca.get("models").cloned().unwrap_or(json!([])),
                 "injectSystem": orca.get("injectSystem").and_then(Value::as_str).unwrap_or(""),
                 "autoLock": orca.get("autoLock").and_then(Value::as_bool).unwrap_or(true),
@@ -113,6 +122,28 @@ pub async fn save(models: Value, inject_system: Option<String>, auto_lock: Optio
         payload["autoLock"] = json!(value);
     }
     call(reqwest::Method::POST, "/orcaterm", Some(payload), 15).await
+}
+
+/// 切换启用中的账号：只改 activeId，其余账号凭据原样保留。
+pub async fn set_active(id: String) -> Result<Value, String> {
+    call(
+        reqwest::Method::POST,
+        "/orcaterm/accounts/active",
+        Some(json!({ "id": id })),
+        15,
+    )
+    .await
+}
+
+/// 移除一个账号；删的是启用中的那个，网关会自动切到剩下的第一个。
+pub async fn remove_account(id: String) -> Result<Value, String> {
+    call(
+        reqwest::Method::POST,
+        "/orcaterm/accounts/remove",
+        Some(json!({ "id": id })),
+        15,
+    )
+    .await
 }
 
 /// 真发一次请求测连通；上游慢模型给到 150 秒。

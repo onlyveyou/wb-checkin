@@ -9,7 +9,7 @@ WorkBuddy / CodeBuddy 多账号每日自动签到 —— macOS 与 Windows 桌�
 - **积分看得见**：每个账号的总量 / 剩余 / 已用，以及近 14 天逐日消耗
 - **换号不丢现场**：在账号之间切换时可选恢复登录态、浏览器会话与侧边栏，切完回到原来那条会话
 
-另外还有一组可选功能，都是把外部额度接进 WorkBuddy 的模型选择器：**openCode**（OpenCode 免费模型）、**workbuddyAI**（WorkBuddy 国际版）、**Any**（自己填 key 的 15 家上游）、**OrcaTerm / 豆包 / Antigravity**（三个网页版免费额度，用账号自己的额度），以及**本地 AI 监控**（本机 llama.cpp / ComfyUI，跑着的模型可一键配置进 WorkBuddy）。
+另外还有一组可选功能，都是把外部额度接进 WorkBuddy 的模型选择器：**openCode**（OpenCode 免费模型）、**workbuddyAI**（WorkBuddy 国际版）、**Any**（自己填 key 的 15 家上游）、**OrcaTerm / 豆包 / Antigravity / Loomy**（四个网页额度平台，用账号自己的额度），以及**本地 AI 监控**（本机 llama.cpp / ComfyUI，跑着的模型可一键配置进 WorkBuddy）。
 
 **这些开关默认全关。** 不开就不占端口、不起进程、不发任何请求 —— 装到没有对应环境的电脑上，它就是个纯粹的签到工具。
 
@@ -77,7 +77,7 @@ Windows 版与 macOS 版功能一致，差别只在系统集成：
 
 ## 界面
 
-左边是固定侧栏，右边是内容区。侧栏按用途分三组：**账号**（workbuddy / 本地 AI 监控）、**模型通道**（openCode / workbuddyAI / Any）、**工具**（OrcaTerm / 豆包 / Antigravity）。角标显示已经拿到的数 —— 账号数、监控中的服务数，拿不到就不显示。
+左边是固定侧栏，右边是内容区。侧栏按用途分三组：**账号**（workbuddy / 本地 AI 监控）、**模型通道**（openCode / workbuddyAI / Any）、**工具**（OrcaTerm / 豆包 / Antigravity / Loomy）。角标显示已经拿到的数 —— 账号数、监控中的服务数，拿不到就不显示。
 
 内容区顶部固定一条标题（页名 + 一行状态摘要 + 右侧主操作），**不跟着内容滚走**；只有下面的内容区滚动。
 
@@ -127,8 +127,9 @@ Windows 版与 macOS 版功能一致，差别只在系统集成：
 | **OrcaTerm**（可选） | 腾讯 OrcaTerm 的扫码登录额度：扫码取 cookie 后反代 `TokenHub/*` / `Hunyuan3/*` 那几个限时免费模型，`orcaterm/auto` 在可用模型间轮换；面板显示累计调用 / 失败 / 冷却 |
 | **豆包**（可选） | 豆包网页额度（doubao.com）：独立 Chrome 登录后，聊天走页面内 `fetch` 让站点 JS 注入签名，消耗的是账号自己的免费额度而不是方舟 API 额度。模型清单从官方接口动态拉取，含每日自动签到、额度与消耗、按会话隔离 |
 | **Antigravity**（可选） | 反代 Google Cloud Code Assist：用 Antigravity IDE 的 OAuth 登录，拿 refresh_token 换 access_token 直连，把 Gemini 风格 SSE 逐帧转成 OpenAI chunk。模型清单与额度都从官方接口取 |
+| **Loomy**（可选） | 讯飞 Loomy 桌面 AI 助理的积分额度：点「网页登录」在本机登录页里用手机号收短信登录，换 14 天 session，网关补鉴权头后**直接转发**（它的模型网关本身就是 OpenAI 兼容的，不需要协议转换）。**可以存多个账号，同一时间只启用一个**；面板显示可用积分构成（永久 + 每日赠送）、上游模型清单，勾选哪些模型进 WorkBuddy |
 
-## 三种添加账号方式的差别
+## 四种添加账号方式的差别
 
 | 方式 | 是否需要官方客户端 | 一次能加几个 | 说明 |
 | --- | --- | --- | --- |
@@ -374,24 +375,26 @@ WorkBuddy → 127.0.0.1:41980 → 隔离的 opencode serve → OpenCode Zen 免�
 
 ## 网页额度渠道（可选）
 
-把三个平台的**网页版免费额度**接进 WorkBuddy 的模型选择器。入口是侧栏的「OrcaTerm / 豆包 / Antigravity」三个页，**全部默认关闭**。它们和「Any」共用同一个内置网关 —— 后者是另外 15 家自己填 key 的上游。
+把四个平台的**网页额度**接进 WorkBuddy 的模型选择器。入口是侧栏的「OrcaTerm / 豆包 / Antigravity / Loomy」四个页，**全部默认关闭**。它们和「Any」共用同一个内置网关 —— 后者是另外 15 家自己填 key 的上游。
 
 ```
 WorkBuddy ──127.0.0.1:8901/v1──▶ 内置网关 ──┬─ OrcaTerm（cookie 反代）
                                             ├─ 豆包（Chrome 页面内 fetch）
                                             ├─ Antigravity（OAuth 反代）
+                                            ├─ Loomy（session 直通）
                                             └─ 15 家上游（自己填 key）
 ```
 
-### 三个渠道的差别
+### 四个渠道的差别
 
 | 渠道 | 认证方式 | 模型从哪来 | 消耗的是什么 |
 | --- | --- | --- | --- |
 | **OrcaTerm** | 独立 Chrome 扫码登录，取 cookie | 固定的 8 个限时免费模型（`TokenHub/*` / `Hunyuan3/*`） | 腾讯云账号里的免费额度 |
 | **豆包** | 独立 Chrome 登录 doubao.com，取 cookie 与设备指纹 | 官方 `brief_list` 接口动态拉，当前账号 16 个 | 豆包账号自己的免费额度（含签到赠送），**不是**火山方舟 API 额度 |
 | **Antigravity** | Antigravity IDE 的 OAuth（PKCE + 本地回调） | `fetchAvailableModels` 动态拉 | Google 账号的 Cloud Code Assist 额度 |
+| **Loomy** | 本机登录页 + 手机号短信验证码（账号服务 HMAC 签名），换 14 天 session；多账号各存一份 | 官方 `/models` 动态拉，含积分倍率 | Loomy 积分：注册赠送 + 每日 5000（次日刷新、不累积），按模型倍率扣 |
 
-三个都需要本机装有 **Chrome / Edge / Chromium** 之一（登录器会自动探测路径）。豆包那个浏览器是**有头**的 —— 豆包按浏览器特征判定，headless 一律被风控拒绝（`710022004`）；启动后会通过 CDP 最小化，平时看不见。装 Antigravity 的机器如果同时配了「Any」里的 Gemini 代理，反代会默认复用，避免国内直连超时。
+前三个都需要本机装有 **Chrome / Edge / Chromium** 之一（登录器会自动探测路径）。豆包那个浏览器是**有头**的 —— 豆包按浏览器特征判定，headless 一律被风控拒绝（`710022004`）；启动后会通过 CDP 最小化，平时看不见。装 Antigravity 的机器如果同时配了「Any」里的 Gemini 代理，反代会默认复用，避免国内直连超时。Loomy 走的是**系统默认浏览器**打开的网关本机登录页（`127.0.0.1:8901/loomy/login`），不挑浏览器特征，所以不需要装 Chrome。
 
 ### 模型怎么进 WorkBuddy
 
@@ -400,7 +403,7 @@ WorkBuddy ──127.0.0.1:8901/v1──▶ 内置网关 ──┬─ OrcaTerm（
 - **轮换** —— 参与 `xxx/auto` 的自动轮换，某个模型被限流时自动换下一个；
 - **单独** —— 以独立模型名出现在 WorkBuddy 的模型选择器里。
 
-**勾选即写入** `~/.workbuddy/models.json`，不用再点保存。每个平台的「启用」开关关掉时，当场把该平台的模型从 `models.json` 里清掉 —— 用不上的条目不会一直塞着。写入前会备份，只动带本程序标记的条目，其他渠道的模型不受影响。Any 页顶部还有一个总开关，管的是整套渠道写不写（见下一节）。
+**勾选即写入** `~/.workbuddy/models.json`，不用再点保存。每个平台的「启用」开关关掉时，当场把该平台的模型从 `models.json` 里清掉 —— 用不上的条目不会一直塞着。写入前会备份，只动带本程序标记的条目，其他渠道的模型不受影响。每个平台只认自己的开关，平台之间没有任何前置条件。
 
 ### 没开启的渠道不会留在模型列表里
 
@@ -416,9 +419,9 @@ WorkBuddy ──127.0.0.1:8901/v1──▶ 内置网关 ──┬─ OrcaTerm（
 
 对应端口没有服务在听，条目就是死链，摘掉。用户手写的模型、别的程序（`18900` 的 OFM 网关、`8800` 的本机后端）都不指向这三个端口，不会被碰。
 
-`8901` 还多一层**总开关**（Any 页顶部「写入 WorkBuddy」）：关掉后即使端口在听，条目也会被摘掉 —— 端口活着只说明网关在跑，不代表用户要它的模型出现在 WorkBuddy 里。关总开关不停网关，渠道、key、测速照常可用；重新打开时按各平台原有的开关与勾选原样写回。
+`8901` 没有额外的一层：端口在听就留着条目，写不写只由各平台自己的开关决定。
 
-**默认全是关的**：总开关与三个平台的开关初始状态都是「不写」，模型清单里不会无缘无故出现条目。要用哪个渠道，先开总开关，再开该平台 —— 登录成功本身不会替你打开。
+**平台开关默认都是关的**：初始状态一律「不写」，模型清单里不会无缘无故出现条目。要用哪个平台就开哪个，登录成功本身不会替你打开。
 
 触发时机：启动 2 分钟后首次巡查、之后每 5 分钟一次；点「停止」立即清；应用退出兜底清一次。探测要连续三次都失败才判「没在跑」，避免把正在 kickstart 的网关、正在冷启动的 sidecar 误判成没开。巡查记录写在 `~/.wb-checkin/models.log`。
 
@@ -452,12 +455,14 @@ WorkBuddy ──127.0.0.1:8901/v1──▶ 内置网关 ──┬─ OrcaTerm（
 ├── doubao_bridge.mjs    豆包：CDP 驱动浏览器、拼请求、解析帧
 ├── orcaterm_auth.mjs    OrcaTerm 扫码登录器
 ├── antigravity.mjs      Antigravity OAuth 反代
+├── loomy.mjs            Loomy 短信登录（账号服务签名）、模型清单、积分查询
+├── loomy-login.html     登录页（网关自己发，浏览器里打开）
 ├── node                 运行时（macOS；Windows 上是 node.exe）
 ├── .gateway.pid         进程号，重启时按它精确杀进程
 └── gateway.log          运行日志
 ```
 
-豆包与 OrcaTerm 的浏览器用独立 profile（`.doubao-chrome-profile` / `.orcaterm-chrome-profile`），与你日常用的浏览器互不干扰；登录态是普通 cookie，放在网关的 `config.json` 里，**不会**写进系统钥匙串或上传。
+豆包与 OrcaTerm 的浏览器用独立 profile（`.doubao-chrome-profile` / `.orcaterm-chrome-profile`），与你日常用的浏览器互不干扰；登录态是普通 cookie，放在网关的 `config.json` 里，**不会**写进系统钥匙串或上传。Loomy 不用浏览器 profile：多个账号的 14 天登录态存在同一份 `config.json`（权限 600），**不存密码**；移除账号即清掉它的登录态。
 
 ## 没有签名意味着什么（排错）
 
@@ -579,7 +584,7 @@ node scripts/verify-popover-refresh.mjs
 
 签到、积分、账号资料均通过官方客户端的接口调用，鉴权使用账号自己的 token。
 
-网页额度渠道调用的是各平台自己的网页接口（豆包 `chat/completion`、OrcaTerm 的平台网关、Antigravity 的 `v1internal`），鉴权用你登录后的 cookie 或 OAuth token，同样是「账号自己的凭证访问账号自己的额度」。请求清单与参数不在此展开。
+网页额度渠道调用的是各平台自己的网页接口（豆包 `chat/completion`、OrcaTerm 的平台网关、Antigravity 的 `v1internal`、Loomy 的 `loomyad.xunfei.cn/api/v1`），鉴权用你登录后的 cookie / OAuth token / 登录态，同样是「账号自己的凭证访问账号自己的额度」。请求清单与参数不在此展开。
 
 ## 注意
 
@@ -595,6 +600,7 @@ node scripts/verify-popover-refresh.mjs
 - 监控依赖本机路径与端口。把 App 装到另一台电脑后，「监控设置」里的路径若不同，需要重新填一次；日志目录与 smctemp 的约定位置在多台机器上一致时可留空。
 - 网页额度渠道消耗的是**你账号在该平台的免费额度**，与 WorkBuddy 自己的积分无关；额度规则由平台单方决定，随时可能收紧或下线，届时对应模型会失效 —— 面板会显示上游返回的错误码，而不是笼统的「失败」。
 - 豆包与 OrcaTerm 的登录态是 cookie，有有效期。失效后到对应页面点「重新登录」重扫一次；豆包的请求若被平台风控拒绝（`710022002` / `710022004`），面板会提示，同一账号会进入一段冷却期，避免反复触发。
+- Loomy 的登录态是 14 天固定期限、没有 refresh token，也**不保存密码**，过期只能重新网页登录一次。面板会显示每个账号的剩余天数，快到期的那个提前点「续登」即可；同时存了几个账号时，切到另一个账号不用等前一个过期。
 - 内置网关监听 `127.0.0.1:8901`，**本机无鉴权**。不需要这些渠道时把功能关掉，端口就不会起。
 - 本项目为个人自用工具，非官方产品。
 

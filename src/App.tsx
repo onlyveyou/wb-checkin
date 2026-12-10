@@ -27,6 +27,7 @@ import LocalAiPanel from "./components/LocalAiPanel";
 import OrcaTermPanel from "./components/OrcaTermPanel";
 import DoubaoPanel from "./components/DoubaoPanel";
 import AntigravityPanel from "./components/AntigravityPanel";
+import LoomyPanel from "./components/LoomyPanel";
 import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
 import { channelTab } from "./components/ErrorList";
@@ -66,6 +67,25 @@ function dateKey(date: Date): string {
 
 function todayLocal(): string {
   return dateKey(new Date());
+}
+
+/** 「Any 渠道单独放出来」的用户选择：只放用户点过开关的平台，偏好存本地。 */
+const HUB_PINNED_KEY = "wb-checkin.hub.pinned";
+function loadHubPinned(): string[] {
+  try {
+    const raw = localStorage.getItem(HUB_PINNED_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function saveHubPinned(names: string[]): void {
+  try {
+    localStorage.setItem(HUB_PINNED_KEY, JSON.stringify(names));
+  } catch {
+    /* localStorage 不可用就只在本次会话生效 */
+  }
 }
 
 /// 字节数按 1024 进制换算，硬盘容量与网速共用一套口径。
@@ -129,49 +149,63 @@ const MENUBAR_OPTIONS: { key: string; label: string; hint: string }[] = [
   { key: "mem", label: "内存", hint: "已用物理内存比例，写作 MEM 61%" },
 ];
 
-type Tab = "checkin" | "ai" | "ferry" | "wbai" | "freehub" | "orcaterm" | "doubao" | "antigravity";
+type Tab =
+  | "checkin"
+  | "ai"
+  | "ferry"
+  | "wbai"
+  | "freehub"
+  | "orcaterm"
+  | "doubao"
+  | "antigravity"
+  | "loomy"
+  /** Any 里单独放出来的某个平台：hub:<provider.name> */
+  | `hub:${string}`;
 
 /**
- * 左侧导航：原来横排的 8 枚标签按「账号 / 模型通道 / 工具」三组归类。
+ * 左侧导航：原来横排的标签按「账号 / 模型通道」两组归类（工具项已并入 Any）。
  * 顺序即分组内的展示顺序；`hint` 只进 title，不占界面位置。
  */
-const NAV_GROUPS: { title: string; items: { key: Tab; label: string; hint: string }[] }[] = [
+const NAV_GROUPS: {
+  title: string;
+  items: { key: Exclude<Tab, `hub:${string}`>; label: string; hint: string }[];
+}[] = [
   {
     title: "账号",
     items: [
-      { key: "checkin", label: "workbuddy", hint: "多账号每日自动签到与成长中心" },
+      { key: "checkin", label: "WorkBuddy", hint: "多账号每日自动签到与成长中心" },
       { key: "ai", label: "本地 AI 监控", hint: "只读本机推理服务与日志，不改任何东西" },
     ],
   },
   {
     title: "模型通道",
     items: [
-      { key: "ferry", label: "openCode", hint: "借 opencode 的免费模型，需要 Node 22+" },
-      { key: "wbai", label: "workbuddyAI", hint: "借 workbuddyAI 账号的额度，可多账号切换" },
+      { key: "ferry", label: "OpenCode", hint: "借 opencode 的免费模型，需要 Node 22+" },
+      { key: "wbai", label: "WorkBuddyAI", hint: "借 workbuddyAI 账号的额度，可多账号切换" },
       { key: "freehub", label: "Any", hint: "接任意 OpenAI 兼容上游，需要本机网关" },
-    ],
-  },
-  {
-    title: "工具",
-    items: [
-      { key: "orcaterm", label: "OrcaTerm", hint: "终端侧模型接入" },
-      { key: "doubao", label: "豆包", hint: "豆包账号与网关" },
-      { key: "antigravity", label: "Antigravity", hint: "Antigravity 账号与网关" },
     ],
   },
 ];
 
 /** 右侧页面标题。副标题按当前状态现算，见组件里的 `pageSub`。 */
-const PAGE_TITLE: Record<Tab, string> = {
-  checkin: "workbuddy",
+const PAGE_TITLE: Record<string, string> = {
+  checkin: "WorkBuddy",
   ai: "本地 AI 监控",
-  ferry: "openCode",
-  wbai: "workbuddyAI",
+  ferry: "OpenCode",
+  wbai: "WorkBuddyAI",
   freehub: "Any",
   orcaterm: "OrcaTerm",
   doubao: "豆包",
   antigravity: "Antigravity",
+  loomy: "Loomy",
 };
+
+/** Any 单平台入口的展示名（title 比 name 可读）。 */
+function hubTitle(tab: string, providers: { name: string; title: string }[]): string {
+  if (!tab.startsWith("hub:")) return PAGE_TITLE[tab] ?? tab;
+  const name = tab.slice(4);
+  return providers.find((p) => p.name === name)?.title ?? name;
+}
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("checkin");
@@ -609,10 +643,6 @@ export default function App() {
   };
 
   const remove = async (account: Account) => {
-    const label = account.nickname || account.email || account.uid || "该账号";
-    if (!window.confirm(`确认删除「${label}」？本地保存的凭证会一并移除。`)) {
-      return;
-    }
     try {
       await api.deleteAccount(account.id);
       await refresh();
@@ -808,6 +838,89 @@ export default function App() {
   const lastPushAt = useRef<Map<string, number>>(new Map());
   const pushReady = useRef(false);
 
+  /**
+   * 侧栏状态点：只看「这个通道的开关是不是开着」，开着就是绿点。
+   * 不掺登录态 —— 开关开着但账号过期是另一回事，点要是跟着灰掉，
+   * 同一个点会时绿时灰，反而看不出到底是哪一步没配。
+   */
+  const [navEnabled, setNavEnabled] = useState<Record<string, boolean>>({});
+  /** Any 里已配置的渠道（含今日自检状态），供侧栏与标题解析使用 */
+  const [hubProviders, setHubProviders] = useState<
+    { name: string; title: string; status: "ok" | "failed" | "skipped" | "none" }[]
+  >([]);
+  /** 用户手动「放出来」到侧栏的渠道名；默认全部不放，想放哪个自己开 */
+  const [hubPinned, setHubPinned] = useState<string[]>(loadHubPinned);
+  const toggleHubPin = useCallback((name: string) => {
+    setHubPinned((prev) => {
+      const next = prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name];
+      saveHubPinned(next);
+      return next;
+    });
+  }, []);
+  /** 今天是否已经自动触发过每日自检（app 常驻菜单栏，跨天要靠它重跑） */
+  const dailyAutoDay = useRef<string>("");
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      const next: Record<string, boolean> = {};
+      try {
+        const hub = await api.freehubState();
+        if (!alive) return;
+        // Any 现在也有自己的开关：开关关掉 = 这一组不写进 WorkBuddy，圆点跟着灭；
+        // 开着时再看有没有没被停用的渠道（全停用等于没有模型可用）
+        next.freehub =
+          hub.inject?.any?.enabled !== false && (hub.providers ?? []).some((p) => !p.disabled);
+        for (const key of ["orcaterm", "doubao", "antigravity", "loomy"]) {
+          next[key] = hub.inject?.[key]?.enabled === true;
+        }
+        // 只把「已配置」的渠道放出来：有 key 或允许匿名，且没停用。
+        // 每日自检结果决定圆点颜色；今天没测过就按未测（灰点）显示。
+        const dailyItems = hub.dailyCheck?.items ?? [];
+        setHubProviders(
+          (hub.providers ?? [])
+            .filter((p) => !p.disabled && (p.keyPresent || p.allowNoKey))
+            .map((p) => {
+              const d = dailyItems.find((item) => item.key === p.name);
+              return {
+                name: p.name,
+                title: p.title,
+                status: d?.status ?? "none",
+              };
+            }),
+        );
+        // 每天首次拿到状态且网关在线时触发自检；后端按自然日缓存，重复调用不消耗额度。
+        // 只有缓存确实属于今天才算数，跨天会自动再跑一次。
+        if (hub.offline !== true && hub.dailyCheck?.ok === true && hub.dailyCheck.day === todayLocal()) {
+          dailyAutoDay.current = hub.dailyCheck.day;
+        } else if (hub.offline !== true && dailyAutoDay.current !== todayLocal()) {
+          dailyAutoDay.current = todayLocal();
+          void api.freehubDailyCheck(false).catch(() => undefined);
+        }
+      } catch {
+        // 网关没起来：这几项按未启用画，不在侧栏弹错 —— 面板里已经会说清楚
+      }
+      try {
+        const ferry = await api.ferryStatus();
+        if (alive) next.ferry = ferry.running === true;
+      } catch {
+        /* 拿不到就保持未启用 */
+      }
+      try {
+        const wbai = await api.wbaiStatus();
+        if (alive) next.wbai = wbai.running === true && wbai.loggedIn === true;
+      } catch {
+        /* 同上 */
+      }
+      if (alive) setNavEnabled(next);
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 15000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   useEffect(() => {
     let alive = true;
     const keyOf = (item: ModelError) => `${item.channel}|${item.id}|${item.ts}`;
@@ -872,11 +985,15 @@ export default function App() {
             ? "可多账号切换 · 借 workbuddyAI 账号的额度"
             : tab === "freehub"
               ? "需要本机网关 8901 · 接任意 OpenAI 兼容上游"
-              : tab === "orcaterm"
+              : tab.startsWith("hub:")
+                ? "Any 单渠道 · 今日可用性与配置"
+                : tab === "orcaterm"
                 ? "终端侧模型接入"
                 : tab === "doubao"
                   ? "豆包账号与网关"
-                  : "Antigravity 账号接入";
+                  : tab === "loomy"
+                    ? "讯飞 Loomy 账号额度接入"
+                    : "Antigravity 账号接入";
 
   return (
     <div className="app">
@@ -917,6 +1034,8 @@ export default function App() {
                     : item.key === "ai" && config.local_ai.enabled
                       ? `${config.local_ai.services.length}`
                       : "";
+                // 签到页用数字角标表示账号数，不再叠一个点；其余通道一点到底。
+                const on = item.key === "ai" ? config.local_ai.enabled : navEnabled[item.key] === true;
                 return (
                   <button
                     key={item.key}
@@ -930,11 +1049,52 @@ export default function App() {
                     </span>
                     <span className="nav-label">{item.label}</span>
                     {meta && <span className="nav-meta">{meta}</span>}
+                    {item.key !== "checkin" && (
+                      <span
+                        className={`nav-dot${on ? " on" : ""}`}
+                        role="img"
+                        aria-label={on ? "已启用" : "未启用"}
+                        title={on ? "已启用" : "未启用"}
+                      />
+                    )}
                   </button>
                 );
               })}
             </div>
           ))}
+
+          {hubProviders.some((p) => hubPinned.includes(p.name)) && (
+            <div className="nav-group">
+              <div className="nav-title">Any 渠道 · 每日自检</div>
+              {hubProviders.filter((p) => hubPinned.includes(p.name)).map((p) => {
+                const key = `hub:${p.name}` as Tab;
+                const on = p.status === "ok";
+                const bad = p.status === "failed";
+                const dotClass = `nav-dot${on ? " on" : ""}${bad ? " danger" : ""}`;
+                const tip =
+                  p.status === "ok"
+                    ? "今日自检通过"
+                    : bad
+                      ? "今日自检失败 · 点进去看原因"
+                      : "今天还没测过 · 点进去可手动自检";
+                return (
+                  <button
+                    key={key}
+                    className={`nav-item${tab === key ? " on" : ""}`}
+                    onClick={() => setTab(key)}
+                    title={tip}
+                    aria-current={tab === key ? "page" : undefined}
+                  >
+                    <span className="nav-ico">
+                      <NavIcon name="freehub" />
+                    </span>
+                    <span className="nav-label">{p.title}</span>
+                    <span className={dotClass} role="img" aria-label={tip} title={tip} />
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </nav>
 
         {/* 外观：与 macOS 的分段控件同形，选中段浮起 */}
@@ -959,7 +1119,7 @@ export default function App() {
       <div className="main">
         <header className="page-head" data-tauri-drag-region>
           <div className="page-title" data-tauri-drag-region>
-            <h1>{PAGE_TITLE[tab]}</h1>
+            <h1>{hubTitle(tab, hubProviders)}</h1>
             <span className="page-sub">{pageSub}</span>
           </div>
           {tab === "checkin" && (
@@ -982,8 +1142,24 @@ export default function App() {
           <DoubaoPanel active={tab === "doubao"} onError={showError} />
         ) : tab === "antigravity" ? (
           <AntigravityPanel active={tab === "antigravity"} onError={showError} />
+        ) : tab === "loomy" ? (
+          <LoomyPanel active={tab === "loomy"} onError={showError} />
         ) : tab === "freehub" ? (
-          <FreeHubPanel active={tab === "freehub"} onError={showError} />
+          <FreeHubPanel
+            active={tab === "freehub"}
+            onError={showError}
+            pinned={hubPinned}
+            onTogglePin={toggleHubPin}
+          />
+        ) : tab.startsWith("hub:") ? (
+          <FreeHubPanel
+            active
+            onError={showError}
+            focusProvider={tab.slice(4)}
+            onBack={() => setTab("freehub")}
+            pinned={hubPinned}
+            onTogglePin={toggleHubPin}
+          />
         ) : tab === "ferry" ? (
           <FerryPanel active={tab === "ferry"} onError={showError} />
         ) : tab === "wbai" ? (
@@ -1545,7 +1721,9 @@ export default function App() {
       <PushToast
         items={pushes}
         onOpen={(error) => {
-          setTab(channelTab(error.channel) as Tab);
+          const t = channelTab(error.channel) as Tab;
+          // 豆包 / Loomy 入口已从侧栏隐藏，推送跳转不能落到隐藏页，统一兜底到 Any。
+          setTab(t === "doubao" || t === "loomy" ? "freehub" : t);
           setPushes((prev) => prev.filter((item) => item.error.channel !== error.channel));
         }}
         onDismiss={(key) => setPushes((prev) => prev.filter((item) => item.key !== key))}

@@ -40,14 +40,20 @@ export default function ModelInjectPicker({
   busy,
   autoHint,
   onSave,
+  showEnable = true,
   children,
 }: {
-  provider: "orcaterm" | "doubao" | "antigravity";
+  provider: "orcaterm" | "doubao" | "antigravity" | "loomy";
   rows: ModelRow[];
   entry: InjectEntry;
   busy?: boolean;
   autoHint?: string;
   onSave: (next: InjectEntry) => void | Promise<void>;
+  /**
+   * 面板顶部已经有「启用这个平台」时传 false：同一个开关在一屏里只能有一个，
+   * 两处都放用户反而不知道该点哪个。默认 true，老面板行为不变。
+   */
+  showEnable?: boolean;
   children?: React.ReactNode;
 }) {
   // 默认「关」：没拿到网关状态、或老配置里没有这个字段，都按不写处理。
@@ -129,21 +135,23 @@ export default function ModelInjectPicker({
 
   return (
     <>
-      <div className="row">
-        <div>
-          <div className="row-label">启用这个平台</div>
-          <div className="row-hint">
-            开启后按下面的勾选写入 WorkBuddy 的模型列表；关掉会立即把该平台的模型
-            从 <code>~/.workbuddy/models.json</code> 清掉，列表立刻变干净。
+      {showEnable && (
+        <div className="row">
+          <div>
+            <div className="row-label">启用这个平台</div>
+            <div className="row-hint">
+              开启后按下面的勾选写入 WorkBuddy 的模型列表；关掉会立即把该平台的模型
+              从 <code>~/.workbuddy/models.json</code> 清掉，列表立刻变干净。
+            </div>
           </div>
+          <button
+            className="switch"
+            data-on={enabled}
+            aria-label={`切换 ${provider} 启用状态`}
+            onClick={() => apply(normalize({ enabled: !enabled }))}
+          />
         </div>
-        <button
-          className="switch"
-          data-on={enabled}
-          aria-label={`切换 ${provider} 启用状态`}
-          onClick={() => apply(normalize({ enabled: !enabled }))}
-        />
-      </div>
+      )}
 
       <div className="row">
         <div style={{ flex: 1 }}>

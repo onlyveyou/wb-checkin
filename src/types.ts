@@ -646,20 +646,24 @@ export interface FreeHubProvider {
   modelLabels: Record<string, string>;
   inTier: { ok: number; fail: number; cooling: number; active: number; cooldownLeftMs: number };
   stats: { ok: number; fail: number };
+  /** 质量位次：网关按 high → standard → all 三档算出来的排名依据（rank 越小越强） */
+  quality?: { tier: string | null; rank: number };
 }
 
 export interface FreeHubState {
   ok: boolean;
   offline?: boolean;
   message?: string;
-  /** 总开关：这套渠道要不要写进 WorkBuddy。属于本机配置，网关离线时也有值。 */
-  injectAll?: boolean;
   tier?: string;
   tiers?: string[];
   queueSize?: number;
   skipped?: number;
   uptimeSec?: number;
   providers?: FreeHubProvider[];
+  /** 各平台注入开关（网关原样返回，侧栏状态点与面板初始化共用） */
+  inject?: Record<string, { enabled?: boolean; rotate?: string[]; inject?: string[] } | undefined>;
+  /** Any 里各渠道的当日可用性自检结果（state 一并带出，侧栏/列表共用） */
+  dailyCheck?: FreeHubDailyCheck;
   /** 三个网页额度平台的登录态（credential = 已经有可用凭据） */
   orcaterm?: { credential?: boolean; uin?: string };
   doubao?: { credential?: boolean; catalog?: unknown[] };
@@ -748,7 +752,40 @@ export interface FreeHubSelfcheck {
   at?: number;
 }
 
+/** Any 里每个已配置渠道的每日可用性结果（按渠道名索引，跨天自动作废）。 */
+export interface FreeHubDailyCheck {
+  ok: boolean;
+  /** 结果归属的自然日 YYYY-MM-DD；跨天后 ok=false，前端应重新触发自检 */
+  day?: string;
+  offline?: boolean;
+  message?: string;
+  items: {
+    key: string;
+    title: string;
+    model: string;
+    status: "ok" | "failed" | "skipped";
+    ms: number;
+    answer?: string;
+    message?: string;
+  }[];
+  passed?: number;
+  total?: number;
+  at?: number;
+}
+
 /** OrcaTerm 免费模型：凭据在网关 config.json，这里只读状态、不持有 cookie。 */
+export interface OrcaTermAccount {
+  id: string;
+  /** 腾讯云 uin（已登录才填） */
+  uin: string;
+  label: string;
+  addedAt: number;
+  /** 当前启用中的那个 */
+  active: boolean;
+  /** cookie 里还有 skey */
+  alive: boolean;
+}
+
 export interface OrcaTermState {
   ok: boolean;
   offline?: boolean;
@@ -758,6 +795,9 @@ export interface OrcaTermState {
   expired?: boolean;
   error?: string;
   uin: string;
+  /** 多账号：扫过的号都在 accounts[]，同一时间只有一个 activeId 生效 */
+  activeId?: string;
+  accounts?: OrcaTermAccount[];
   models: string[];
   injectSystem: string;
   autoLock: boolean;
@@ -858,7 +898,118 @@ export interface InjectConfig {
   orcaterm?: InjectEntry;
   doubao?: InjectEntry;
   antigravity?: InjectEntry;
+  loomy?: InjectEntry;
   [key: string]: InjectEntry | undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Loomy（讯飞桌面 AI 助理）
+// ---------------------------------------------------------------------------
+
+export interface LoomyQuota {
+  balance: number;
+  /** 每日赠送，消耗优先于永久积分，次日刷新 */
+  dailyBalance: number;
+  available: number;
+  updatedAt: number;
+}
+
+/** 每日签到态：status/businessDate/resetsAt 都来自服务端 summary，本机只补「上次结果」 */
+export interface LoomyCheckin {
+  status: "available" | "claimed" | "inactive" | "unknown";
+  amount: number;
+  businessDate: string;
+  resetsAt: string;
+  claimedToday: boolean;
+  autoCheckin: boolean;
+  lastResult: "" | "ok" | "already" | "failed" | "blocked";
+  lastMessage: string;
+  lastAt: number;
+}
+
+export interface LoomyCheckinResult {
+  ok: boolean;
+  already?: boolean;
+  message?: string;
+  amount?: number;
+  businessDate?: string;
+  error?: string;
+  code?: string;
+  /** 需要人机验证：在浏览器里打开 verifyUrl，验证页自己回传结果 */
+  needVerify?: boolean;
+  verifyUrl?: string;
+  challenge?: { verificationId: string; captchaId: string; expiresAt: number };
+  points?: LoomyQuota;
+  checkin?: LoomyCheckin | null;
+}
+
+export interface LoomyModel {
+  id: string;
+  name: string;
+  /** 积分倍率，0 表示清单里没标 */
+  multiplier: number;
+  contextLength?: number;
+}
+
+export interface LoomyAccount {
+  id: string;
+  /** 已脱敏：138****8000 */
+  phone: string;
+  userid: string;
+  expireAt: number;
+  daysLeft: number | null;
+  addedAt: number;
+  active: boolean;
+  /** 登录态已过期，需要重新网页登录 */
+  dead: boolean;
+  selected: string[];
+  quota: LoomyQuota | null;
+}
+
+export interface LoomyState {
+  ok: boolean;
+  offline?: boolean;
+  message?: string;
+  credential: boolean;
+  expired?: boolean;
+  error?: string;
+  /** 当前启用账号（已脱敏） */
+  phone: string;
+  userid: string;
+  expireAt: number;
+  daysLeft: number | null;
+  /** 当前启用账号已勾选的模型 */
+  models: string[];
+  labels: Record<string, string>;
+  /** 当前启用账号能用的全部模型 */
+  catalog: LoomyModel[];
+  accounts: LoomyAccount[];
+  activeId: string;
+  quota: LoomyQuota | null;
+  /** 每日签到态（服务端 summary + 本机记录） */
+  checkin?: LoomyCheckin | null;
+  inject: Partial<InjectEntry>;
+}
+
+export interface LoomyLoginStart {
+  ok: boolean;
+  started: boolean;
+  url: string;
+  /** 浏览器是否被成功唤起 */
+  opened: boolean;
+  message: string;
+}
+
+export interface LoomyLoginStatus {
+  ok: boolean;
+  state: "idle" | "waiting" | "success" | string;
+  message?: string;
+  credential?: boolean;
+  accounts?: number;
+  activeId?: string;
+  phone?: string;
+  expired?: boolean;
+  error?: string;
 }
 
 // ---------------------------------------------------------------------------

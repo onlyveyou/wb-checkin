@@ -387,6 +387,91 @@ const modelErrors = [
   },
 ];
 
+// Loomy 面板的演示状态：默认两个账号（一启用一备用），`?loomy=off` 截空态。
+const loomyModels = [
+  "spark-x",
+  "qwen3.8-flash",
+  "GLM-5.3-Flash",
+  "deepseek-v4-flash-0731",
+  "mimo-v2.5",
+  "MiniMax-M3",
+  "Kimi-k2.6",
+  "qwen-3.8-max",
+];
+const loomyLabels: Record<string, string> = {
+  "spark-x": "Spark X2.5 (x0.1)",
+  "qwen3.8-flash": "qwen 3.8 flash (x0.8)",
+  "GLM-5.3-Flash": "GLM 5.3 Flash (x0.8)",
+  "deepseek-v4-flash-0731": "DeepSeek V4 Flash (x3.0)",
+  "mimo-v2.5": "MiMo V2.5 (x3.3)",
+  "MiniMax-M3": "MiniMax M3 (x4.0)",
+  "Kimi-k2.6": "Kimi k2.6 (x6.5)",
+  "qwen-3.8-max": "Qwen 3.8 Max (x12.0)",
+};
+const loomyCatalog = loomyModels.map((id) => ({
+  id,
+  name: loomyLabels[id] || id,
+  multiplier: Number((loomyLabels[id] || "").match(/x([\d.]+)/i)?.[1] || 0),
+}));
+const loomyQuota = {
+  balance: 5_500,
+  dailyBalance: 4_820,
+  available: 10_320,
+  updatedAt: Math.floor(Date.now() / 1000) - 120,
+};
+let mockLoomyActive = "lm_demo1";
+
+function loomyState() {
+  const q = new URLSearchParams(window.location.search).get("loomy");
+  const off = q === "off";
+  const accounts = off ? [] : [
+    {
+      id: "lm_demo1",
+      phone: "138****8000",
+      userid: "261031201311899167",
+      expireAt: Math.floor(Date.now() / 1000) + 11 * 86_400,
+      daysLeft: 11.3,
+      addedAt: Math.floor(Date.now() / 1000) - 3 * 86_400,
+      active: mockLoomyActive === "lm_demo1",
+      dead: false,
+      selected: loomyModels.slice(0, 5),
+      quota: loomyQuota,
+    },
+    {
+      id: "lm_demo2",
+      phone: "150****2233",
+      userid: "261031201311772045",
+      expireAt: Math.floor(Date.now() / 1000) + 13 * 86_400,
+      daysLeft: 13.1,
+      addedAt: Math.floor(Date.now() / 1000) - 86_400,
+      active: mockLoomyActive === "lm_demo2",
+      dead: false,
+      selected: loomyModels.slice(0, 3),
+      quota: { ...loomyQuota, available: 2_180 },
+    },
+  ];
+  const current = accounts.find((a) => a.active) || accounts[0] || null;
+  return {
+    ok: true,
+    offline: false,
+    credential: Boolean(current),
+    expired: false,
+    error: "",
+    phone: current?.phone || "",
+    userid: current?.userid || "",
+    expireAt: current?.expireAt || 0,
+    daysLeft: current?.daysLeft ?? null,
+    models: current?.selected || [],
+    labels: loomyLabels,
+    catalog: current ? loomyCatalog : [],
+    accounts,
+    activeId: current?.id || "",
+    quota: current?.quota || null,
+    // 勾选状态跟着「启用中」的账号走，和真实网关的镜像逻辑一致
+    inject: { enabled: !off, rotate: current?.selected || [], inject: ["auto"] },
+  };
+}
+
 const routes: Record<string, Handler> = {
   // 预览环境按 limit 截断，跟后端一样返回 { errors }
   errors_recent: (_c, args) => ({
@@ -570,6 +655,35 @@ const routes: Record<string, Handler> = {
   ferry_selection: (_command, args) => ({ excludedModels: [String(args?.model ?? "")] }),
   ferry_set_proxy: (_command, args) => ({ useSystemProxy: Boolean(args?.enabled) }),
   ferry_logs: () => ({ file: "~/.wb-checkin/ferry/ferry.log", lines: ferryLogLines }),
+  // Loomy 面板：预览里给「已登录」的完整状态，`?loomy=off` 时退回未登录的登录表单。
+  loomy_state: () => loomyState(),
+  loomy_login_status: () => ({
+    ok: true,
+    state: "idle",
+    credential: loomyState().credential,
+    accounts: loomyState().accounts.length,
+    activeId: loomyState().activeId,
+    phone: loomyState().phone,
+  }),
+  loomy_quota: () => loomyState().quota,
+  loomy_login: () => ({
+    ok: true,
+    started: true,
+    url: "http://127.0.0.1:8901/loomy/login?t=demo",
+    opened: true,
+    message: "浏览器已打开登录页，请在网页里完成登录",
+  }),
+  loomy_set_active: (_c, args) => {
+    mockLoomyActive = String(args?.id || "");
+    return { ok: true, activeId: mockLoomyActive };
+  },
+  loomy_remove: (_c, args) => {
+    if (mockLoomyActive === String(args?.id || "")) mockLoomyActive = "";
+    return { ok: true, activeId: mockLoomyActive };
+  },
+  loomy_save: () => ({ ok: true, models: [] }),
+  loomy_logout: () => ({ ok: true }),
+  loomy_test: () => ({ ok: true, text: "可用", ms: 1180, model: "spark-x" }),
   // 积分趋势：造两周的演示数据，否则截图里只会是空态。
   // 真实接口按「逐请求用量」聚合，这里直接给聚合后的日序列，形状与线上一致。
   usage_cached: () => demoUsage,

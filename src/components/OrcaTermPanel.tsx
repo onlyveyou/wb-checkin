@@ -62,6 +62,7 @@ export default function OrcaTermPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -110,6 +111,42 @@ export default function OrcaTermPanel({
   const offline = state?.offline === true;
   const credential = state?.credential === true || login?.credential === true;
   const stats = state?.stats || {};
+  const accounts = state?.accounts || [];
+
+  /** 切换启用账号：只改 activeId，其余账号的 cookie 原样留着，随时切回来。 */
+  async function doActivate(id: string) {
+    setBusy(`activate:${id}`);
+    setNotice(null);
+    try {
+      await api.orcatermSetActive(id);
+      setNotice("已切换启用账号，WorkBuddy 里的 OrcaTerm 模型跟着换号");
+      await refresh();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** 移除账号要按两次：第一次变成「确认移除」，避免误删登录态。 */
+  async function doRemove(id: string) {
+    if (confirmRemove !== id) {
+      setConfirmRemove(id);
+      return;
+    }
+    setBusy(`remove:${id}`);
+    setNotice(null);
+    try {
+      await api.orcatermRemoveAccount(id);
+      setConfirmRemove(null);
+      setNotice("账号已移除");
+      await refresh();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function doLogin() {
     setBusy("login");
@@ -229,6 +266,59 @@ export default function OrcaTermPanel({
         </div>
       ) : (
         <>
+          <div className="section-head"><h2>账号</h2></div>
+          <div className="panel settings">
+            {accounts.length ? (
+              accounts.map((account) => (
+                <div className="row" key={account.id}>
+                  <button
+                    className="acct-radio"
+                    data-on={account.active}
+                    aria-label={account.active ? "当前启用" : "启用这个账号"}
+                    disabled={busy === `activate:${account.id}`}
+                    onClick={() => void doActivate(account.id)}
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="row-label" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span>{account.uin || "未知 uin"}</span>
+                      {account.active && <span className="pill on">启用中</span>}
+                      {!account.alive && <span className="pill" style={{ color: "var(--danger)" }}>已失效</span>}
+                    </div>
+                    <div className="row-hint">
+                      {account.label || "OrcaTerm"}
+                      {account.addedAt
+                        ? ` · 添加于 ${new Date(account.addedAt * 1000).toLocaleDateString("zh-CN")}`
+                        : ""}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flex: "none" }}>
+                    <button className="btn sm" disabled={busy === "login"} onClick={() => void doLogin()}>
+                      续登
+                    </button>
+                    <button
+                      className={`btn sm ghost${confirmRemove === account.id ? " danger" : ""}`}
+                      disabled={busy === `remove:${account.id}`}
+                      onClick={() => void doRemove(account.id)}
+                    >
+                      {confirmRemove === account.id ? "确认移除" : "移除"}
+                    </button>
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="row">
+                <div className="row-hint" style={{ flex: 1 }}>
+                  还没有扫码过账号。点右上角「扫码登录」，登录成功后这个号会出现在这里，可以再多扫几个互相切换。
+                </div>
+              </div>
+            )}
+            <div className="row">
+              <div className="row-hint" style={{ flex: 1 }}>
+                同一时间只有一个「启用中」的账号生效：转发只认它的 cookie，切换后不需要重登。
+              </div>
+            </div>
+          </div>
+
           <div className="section-head"><h2>账号与用量</h2></div>
           <div className="panel settings">
             <div className="row">
