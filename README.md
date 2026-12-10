@@ -1,13 +1,29 @@
+<div align="center">
+
+<img src="src-tauri/icons/icon.png" width="88" alt="WB 签到">
+
 # WB 签到
 
-WorkBuddy / CodeBuddy 多账号每日自动签到 —— macOS 与 Windows 桌面应用（Tauri v2 + Rust + React），一个进程常驻菜单栏，不开窗口也能按时签到。
+**多账号每日签到，常驻菜单栏 —— 不用记得这件事**
 
-官方客户端只管一个账号，签到要手动点，积分要一页页翻。这个工具补上这几件事：
+[![release](https://img.shields.io/github/v/release/onlyveyou/wb-checkin?style=flat-square&color=1f6feb)](https://github.com/onlyveyou/wb-checkin/releases)
+[![platform](https://img.shields.io/badge/platform-macOS%2010.15%2B%20%7C%20Windows%2010%2B-555?style=flat-square)](#安装)
+[![tauri](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20React-24c8db?style=flat-square)](https://v2.tauri.app)
 
-- **多账号并存**：每个账号各自走一次官方授权，互不干扰，不受「客户端同一时刻只能登录一个」的限制
-- **每日自动签到**：启动即签 + 每日兜底，错过的时间点会补签，不用惦记
-- **积分看得见**：每个账号的总量 / 剩余 / 已用，以及近 14 天逐日消耗
-- **换号不丢现场**：在账号之间切换时可选恢复登录态、浏览器会话与侧边栏，切完回到原来那条会话
+</div>
+
+<p align="center"><img src="docs/screenshots/01-accounts.png" width="880" alt="主界面：签到概览、账号列表与 14 天积分趋势"></p>
+
+官方客户端同一时刻只激活一个账号，签到要手动点，积分要一个号一个号翻。手里有几个号的人，每天都要在退登、换号、签到、看余额之间来回走一遍。
+
+WB 签到把这四件事拿掉。它是一个常驻菜单栏的原生应用（Tauri v2 + Rust + React），点窗口的关闭按钮不会退出，进程继续在后台等兜底时刻。
+
+| | |
+| --- | --- |
+| **多账号并存** | 每个账号各走一次官方授权，互不干扰 —— 不受「客户端同一时刻只能登录一个」的限制 |
+| **每日自动签到** | 启动即签 + 每日兜底；错过的时间点会补签，进程活着就会守到点 |
+| **积分一眼看完** | 每个账号的总量 / 剩余 / 已用，加上近 14 天逐日消耗与「今日 / 7 日 / 30 日」对照 |
+| **换号不丢现场** | 在自己已导入的账号之间切换，可选恢复登录态、浏览器会话与侧边栏路由，切完回到原来那条会话 |
 
 另外还有一组可选功能，都是把外部额度接进 WorkBuddy 的模型选择器：**openCode**（OpenCode 免费模型）、**workbuddyAI**（WorkBuddy 国际版）、**Any**（自己填 key 的 16 家上游，按质量分组路由），以及**本地 AI 监控**（本机 llama.cpp / ComfyUI，跑着的模型可一键配置进 WorkBuddy）。
 
