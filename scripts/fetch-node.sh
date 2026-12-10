@@ -55,5 +55,5 @@ for arch in "${WANT[@]}"; do
   /usr/bin/tar -xzf "$TMP/$pkg.tar.gz" -C "$TMP"
   /bin/cp "$TMP/$pkg/bin/node" "$out"
   /bin/chmod 755 "$out"
-  echo "已就位：$out（$(/usr/bin/lipo -archs "$out")，$("$out" --version)）"
+  echo "已就位：${out}（$(/usr/bin/lipo -archs "${out}")，$("${out}" --version)）"
 done
