@@ -19,12 +19,10 @@ die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [ "$(uname -s)" = "Darwin" ] || die "只能在 macOS 上运行。"
 
 ARCH="$(uname -m)"
-if [ "$ARCH" != "arm64" ]; then
-  die "当前 Release 只提供 arm64（Apple 芯片）安装包，本机是 ${ARCH}。
-       Intel 机器请自行构建（产物无隔离属性，也不需要签名）：
-         git clone https://github.com/${REPO}.git && cd wb-checkin
-         npm install && npm run app:build -- --target universal-apple-darwin"
-fi
+case "$ARCH" in
+  arm64|x86_64) ;;   # 通用包两种架构都在，不用挑
+  *) die "不支持的架构：${ARCH}（安装包只含 arm64 与 x86_64）。" ;;
+esac
 
 command -v curl >/dev/null 2>&1 || die "找不到 curl。"
 [ -w /Applications ] || die "/Applications 不可写，请用有管理员权限的账户重新执行。"
