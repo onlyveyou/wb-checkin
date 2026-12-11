@@ -28,6 +28,7 @@ import OrcaTermPanel from "./components/OrcaTermPanel";
 import DoubaoPanel from "./components/DoubaoPanel";
 import AntigravityPanel from "./components/AntigravityPanel";
 import LoomyPanel from "./components/LoomyPanel";
+import CroliPanel from "./components/CroliPanel";
 import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
 import { channelTab } from "./components/ErrorList";
@@ -154,6 +155,7 @@ type Tab =
   | "ai"
   | "ferry"
   | "wbai"
+  | "croli"
   | "freehub"
   | "orcaterm"
   | "doubao"
@@ -182,6 +184,7 @@ const NAV_GROUPS: {
     items: [
       { key: "ferry", label: "OpenCode", hint: "借 opencode 的免费模型，需要 Node 22+" },
       { key: "wbai", label: "WorkBuddyAI", hint: "借 workbuddyAI 账号的额度，可多账号切换" },
+      { key: "croli", label: "Croli", hint: "网页登录 Croli 账号，多账号切换与每日签到" },
       { key: "freehub", label: "Any", hint: "接任意 OpenAI 兼容上游，需要本机网关" },
     ],
   },
@@ -193,6 +196,7 @@ const PAGE_TITLE: Record<string, string> = {
   ai: "本地 AI 监控",
   ferry: "OpenCode",
   wbai: "WorkBuddyAI",
+  croli: "Croli",
   freehub: "Any",
   orcaterm: "OrcaTerm",
   doubao: "豆包",
@@ -983,7 +987,9 @@ export default function App() {
           ? "需要 Node 22+ · 借 openCode 的免费模型"
           : tab === "wbai"
             ? "可多账号切换 · 借 workbuddyAI 账号的额度"
-            : tab === "freehub"
+            : tab === "croli"
+              ? "网页登录 · 多账号切换 · 每日签到"
+              : tab === "freehub"
               ? "需要本机网关 8901 · 接任意 OpenAI 兼容上游"
               : tab.startsWith("hub:")
                 ? "Any 单渠道 · 今日可用性与配置"
@@ -1164,6 +1170,8 @@ export default function App() {
           <FerryPanel active={tab === "ferry"} onError={showError} />
         ) : tab === "wbai" ? (
           <WbaiPanel active={tab === "wbai"} onError={showError} />
+        ) : tab === "croli" ? (
+          <CroliPanel active={tab === "croli"} onError={showError} />
         ) : tab === "ai" ? (
           <LocalAiPanel
             config={config.local_ai}

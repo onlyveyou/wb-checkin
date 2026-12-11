@@ -741,11 +741,254 @@ fn remove_local_in(path: &Path, port: u16) -> usize {
     0
 }
 
+// ---------------------------------------------------------------------------
+// 远端渠道（自带 apiKey 的平台）一键配置到 WorkBuddy
+// ---------------------------------------------------------------------------
+//
+// Croli 这类渠道不在本机：模型挂在它自己的 OpenAI 兼容网关上
+// （`https://ds.croli.net/v1`），凭据是一把长期的 `sk-` key。
+// 这里只负责把「已经验证可用的模型清单」写进 models.json：
+// 同一个渠道重复注入只留最新一轮；删账号时整批摘掉。
+
+fn is_ours_channel(item: &Value, owner: &str) -> bool {
+    item.get(LOCAL_OWNER_FIELD).and_then(Value::as_str) == Some(owner)
+}
+
+/// 把某个远端渠道的模型写进 `models.json`（覆盖上一轮同名渠道的条目）。
+///
+/// `models` 是上游 `/v1/models` 给出的 `(id, 显示名)`。空清单直接返回 0 且
+/// **不动文件** —— 空清单多半是凭据失效或接口变了，这时候把用户已有条目清掉更糟。
+pub fn inject_channel(
+    owner: &str,
+    vendor: &str,
+    url: &str,
+    api_key: &str,
+    models: &[(String, String)],
+) -> Result<usize, String> {
+    inject_channel_in(&models_path(), owner, vendor, url, api_key, models)
+}
+
+fn inject_channel_in(
+    path: &Path,
+    owner: &str,
+    vendor: &str,
+    url: &str,
+    api_key: &str,
+    models: &[(String, String)],
+) -> Result<usize, String> {
+    if models.is_empty() {
+        return Ok(0);
+    }
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for attempt in 0..3 {
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "[]".to_string(),
+            Err(error) => return Err(format!("读 models.json 失败：{error}")),
+        };
+        let document: Value = serde_json::from_str(&original)
+            .map_err(|error| format!("models.json 不是合法 JSON，没有改动：{error}"))?;
+        let (list, mut wrapper) = match document {
+            Value::Array(items) => (items, None),
+            Value::Object(object) => {
+                let items = object
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                (items, Some(object))
+            }
+            _ => return Err("models.json 结构不认识，没有改动".to_string()),
+        };
+
+        // 旧一轮的条目（包括被删掉的模型）先整批摘掉，再按这一轮写回去。
+        let stale: Vec<String> = list
+            .iter()
+            .filter(|item| is_ours_channel(item, owner))
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let mut kept: Vec<Value> = list
+            .into_iter()
+            .filter(|item| !is_ours_channel(item, owner))
+            .collect();
+
+        let mut taken: std::collections::HashSet<String> = kept
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+
+        let mut written = 0usize;
+        let mut new_ids: Vec<String> = Vec::with_capacity(models.len());
+        for (model_id, display) in models {
+            let mut id = format!("{owner}/{model_id}");
+            // 用户自己配过同名条目：不覆盖，也不跳过这一个模型 —— 加后缀区分。
+            while taken.contains(&id) {
+                id.push_str("~");
+            }
+            taken.insert(id.clone());
+            new_ids.push(id.clone());
+            kept.push(serde_json::json!({
+                "id": id,
+                "name": display,
+                "vendor": vendor,
+                "url": url,
+                "apiKey": api_key,
+                "supportsToolCall": true,
+                "supportsImages": false,
+                "supportsReasoning": false,
+                "useCustomProtocol": false,
+                LOCAL_OWNER_FIELD: owner,
+            }));
+            written += 1;
+        }
+
+        let text = match wrapper.as_mut() {
+            Some(object) => {
+                object.insert("models".into(), Value::Array(kept));
+                if let Some(available) = object
+                    .get_mut("availableModels")
+                    .and_then(Value::as_array_mut)
+                {
+                    available.retain(|value| {
+                        value
+                            .as_str()
+                            .map(|value| !stale.iter().any(|gone| gone == value))
+                            .unwrap_or(true)
+                    });
+                    for id in &new_ids {
+                        if !available.iter().any(|value| value.as_str() == Some(id.as_str())) {
+                            available.push(Value::String(id.clone()));
+                        }
+                    }
+                }
+                serde_json::to_string_pretty(&Value::Object(object.clone()))
+            }
+            None => serde_json::to_string_pretty(&Value::Array(kept)),
+        };
+        let Ok(text) = text else {
+            return Err("序列化 models.json 失败".to_string());
+        };
+        if let Ok(current) = fs::read_to_string(&path) {
+            if current != original {
+                if attempt == 2 {
+                    return Err("models.json 正在被其它程序修改，稍后重试".to_string());
+                }
+                continue;
+            }
+        }
+        if path.exists() {
+            backup(path);
+        }
+        replace_file(path, &text).map_err(|error| format!("写 models.json 失败：{error}"))?;
+        log_line(&format!(
+            "渠道 {owner} 写入 {written} 条模型；替换掉上一轮 {} 条",
+            stale.len()
+        ));
+        return Ok(written);
+    }
+    Err("models.json 一直在变，稍后重试".to_string())
+}
+
+/// 摘掉某个远端渠道写过的全部条目（删账号 / 关渠道时用）。只动带标记的。
+pub fn remove_channel(owner: &str) -> usize {
+    remove_channel_in(&models_path(), owner)
+}
+
+fn remove_channel_in(path: &Path, owner: &str) -> usize {
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for attempt in 0..3 {
+        let Ok(original) = fs::read_to_string(&path) else {
+            return 0;
+        };
+        let Ok(document) = serde_json::from_str::<Value>(&original) else {
+            return 0;
+        };
+        let (list, mut wrapper) = match document {
+            Value::Array(items) => (items, None),
+            Value::Object(object) => {
+                let items = object
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                (items, Some(object))
+            }
+            _ => return 0,
+        };
+        let removed: Vec<String> = list
+            .iter()
+            .filter(|item| is_ours_channel(item, owner))
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if removed.is_empty() {
+            return 0;
+        }
+        let kept: Vec<Value> = list
+            .into_iter()
+            .filter(|item| !is_ours_channel(item, owner))
+            .collect();
+        let text = match wrapper.as_mut() {
+            Some(object) => {
+                object.insert("models".into(), Value::Array(kept));
+                if let Some(available) = object
+                    .get_mut("availableModels")
+                    .and_then(Value::as_array_mut)
+                {
+                    available.retain(|value| {
+                        value
+                            .as_str()
+                            .map(|value| !removed.iter().any(|gone| gone == value))
+                            .unwrap_or(true)
+                    });
+                }
+                serde_json::to_string_pretty(&Value::Object(object.clone()))
+            }
+            None => serde_json::to_string_pretty(&Value::Array(kept)),
+        };
+        let Ok(text) = text else {
+            return 0;
+        };
+        if let Ok(current) = fs::read_to_string(&path) {
+            if current != original {
+                if attempt == 2 {
+                    return 0;
+                }
+                continue;
+            }
+        }
+        backup(path);
+        if replace_file(path, &text).is_err() {
+            return 0;
+        }
+        log_line(&format!(
+            "渠道 {owner} 从 models.json 摘掉 {} 条",
+            removed.len()
+        ));
+        return removed.len();
+    }
+    0
+}
+
+/// `models.json` 里这个渠道当前写了几条（界面显示用）。
+pub fn channel_count(owner: &str) -> usize {
+    channel_count_in(&models_path(), owner)
+}
+
+fn channel_count_in(path: &Path, owner: &str) -> usize {
+    read_list(path)
+        .iter()
+        .filter(|item| is_ours_channel(item, owner))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
     fn temp_models(content: Value) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("wb-models-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).expect("建临时目录");
@@ -928,6 +1171,58 @@ mod tests {
         assert_eq!(left["models"].as_array().unwrap().len(), 1);
         assert_eq!(left["availableModels"], json!(["custom"]));
         assert_eq!(local_state_in(&path, 8081, "qwen3"), "off");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn channel_inject_is_idempotent_and_only_touches_its_own_entries() {
+        let path = temp_models(json!([
+            {"id": "deepseek-chat", "name": "自己的", "url": "https://api.deepseek.com/v1/chat/completions"}
+        ]));
+        let url = "https://gateway.example/v1/chat/completions";
+        let first = vec![
+            ("deepseek-v4".to_string(), "DeepSeek V4".to_string()),
+            ("glm-5".to_string(), "GLM-5".to_string()),
+        ];
+        assert_eq!(inject_channel_in(&path, "croli", "Croli", url, "sk-1", &first).unwrap(), 2);
+        assert_eq!(channel_count_in(&path, "croli"), 2);
+
+        // 第二轮少一个模型：上一轮多出来的那条要被摘掉，自己的条目不能动
+        let second = vec![("glm-5".to_string(), "GLM-5".to_string())];
+        assert_eq!(inject_channel_in(&path, "croli", "Croli", url, "sk-2", &second).unwrap(), 1);
+        let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 2, "自己的 1 条 + 渠道的 1 条");
+        assert!(items.iter().any(|item| item["id"] == json!("deepseek-chat")));
+        assert!(items.iter().any(|item| item["id"] == json!("croli/glm-5") && item["apiKey"] == json!("sk-2")));
+
+        // 空清单不清已有条目（凭据失效时别把用户配置抹掉）
+        assert_eq!(inject_channel_in(&path, "croli", "Croli", url, "sk-2", &[]).unwrap(), 0);
+        assert_eq!(channel_count_in(&path, "croli"), 1);
+
+        assert_eq!(remove_channel_in(&path, "croli"), 1);
+        assert_eq!(channel_count_in(&path, "croli"), 0);
+        let left: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(left.as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn channel_inject_keeps_hand_written_namesakes() {
+        let path = temp_models(json!([
+            {"id": "croli/glm-5", "name": "我手写的", "url": "https://other.example/v1/chat/completions"}
+        ]));
+        let models = vec![("glm-5".to_string(), "GLM-5".to_string())];
+        assert_eq!(
+            inject_channel_in(&path, "croli", "Croli", "https://gateway.example/v1/chat/completions", "sk", &models)
+                .unwrap(),
+            1
+        );
+        let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], json!("我手写的"), "手写条目原样保留");
+        assert_eq!(items[1]["id"], json!("croli/glm-5~"), "撞名加后缀，不覆盖");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

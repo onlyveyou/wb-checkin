@@ -991,6 +991,93 @@ export interface LoomyState {
   inject: Partial<InjectEntry>;
 }
 
+// ---------------------------------------------------------------------------
+// Croli：网页登录（Clerk OAuth）+ 多账号 + 积分与每日签到
+// ---------------------------------------------------------------------------
+
+export interface CroliAccount {
+  id: string;
+  email: string;
+  name: string;
+  active: boolean;
+  /** access token 的过期时间（毫秒时间戳） */
+  expiresAt: number;
+  expired: boolean;
+  daysLeft: number;
+  savedAt: number;
+}
+
+export interface CroliBalance {
+  ok: boolean;
+  amount: number | null;
+  error?: string;
+  raw?: unknown;
+}
+
+export interface CroliCheckin {
+  ok: boolean;
+  done: boolean;
+  taskId?: string | null;
+  label?: string | null;
+  error?: string;
+  raw?: unknown;
+}
+
+export interface CroliState {
+  ok: boolean;
+  accounts: CroliAccount[];
+  activeId: string;
+  loggedIn: boolean;
+  issuer: string;
+  balance: CroliBalance | null;
+  checkin: CroliCheckin | null;
+  error: string;
+}
+
+export interface CroliLoginStart {
+  loginId: string;
+  authUrl: string;
+  expiresIn: number;
+}
+
+export interface CroliLoginPoll {
+  done: boolean;
+  status: "pending" | "exchanging" | "ok" | "error";
+  error?: string;
+  expiresIn: number;
+}
+
+export interface CroliCheckinResult {
+  ok: boolean;
+  message?: string;
+  awarded?: number | null;
+  error?: string;
+  raw?: unknown;
+}
+
+export interface CroliModelInfo {
+  id: string;
+  name: string;
+}
+
+/** 当前账号能用的模型 + 已经注入几条 */
+export interface CroliModelsResult {
+  ok: boolean;
+  count: number;
+  models: CroliModelInfo[];
+  /** models.json 里带 croli 归属标记的条目数 */
+  injected: number;
+  url: string;
+  error: string;
+}
+
+export interface CroliInjectResult {
+  ok: boolean;
+  count: number;
+  message?: string;
+  error?: string;
+}
+
 export interface LoomyLoginStart {
   ok: boolean;
   started: boolean;

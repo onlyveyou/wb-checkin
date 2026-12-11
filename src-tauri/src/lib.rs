@@ -13,6 +13,8 @@ mod axdrive;
 mod axdrive;
 mod antigravity;
 mod loomy;
+// Croli：读它本地已配好的通道，按勾选写进 WorkBuddy 模型列表。
+mod croli;
 // 内置网关配置的增量合并：升级时把模板新增的免费渠道/模型补进用户配置。
 mod config_merge;
 mod credits;
@@ -1282,6 +1284,65 @@ async fn antigravity_test(model: Option<String>) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Croli：网页登录（Clerk OAuth + PKCE + 本机回环）、多账号、积分与每日签到
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn croli_state() -> Value {
+    croli::state().await
+}
+
+#[tauri::command]
+async fn croli_login_start() -> Result<Value, String> {
+    croli::start_login().await
+}
+
+#[tauri::command]
+fn croli_login_open(login_id: String) -> Result<(), String> {
+    croli::open_login_page(&login_id)
+}
+
+#[tauri::command]
+async fn croli_login_poll(login_id: String) -> Value {
+    croli::poll_login(&login_id).await
+}
+
+#[tauri::command]
+fn croli_login_cancel(login_id: String) -> bool {
+    croli::cancel_login(&login_id)
+}
+
+#[tauri::command]
+fn croli_switch(id: String) -> Result<Value, String> {
+    croli::switch_account(&id)
+}
+
+#[tauri::command]
+fn croli_remove(id: String) -> Value {
+    croli::remove_account(&id)
+}
+
+#[tauri::command]
+async fn croli_checkin() -> Value {
+    croli::checkin().await
+}
+
+#[tauri::command]
+async fn croli_models() -> Value {
+    croli::models().await
+}
+
+#[tauri::command]
+async fn croli_inject() -> Value {
+    croli::inject().await
+}
+
+#[tauri::command]
+async fn croli_probe() -> Value {
+    croli::probe().await
+}
+
+// ---------------------------------------------------------------------------
 // Loomy（讯飞桌面 AI 助理）：网页登录（浏览器收短信）+ 多账号，模型额度直连 OpenAI 兼容网关
 // ---------------------------------------------------------------------------
 
@@ -1289,7 +1350,6 @@ async fn antigravity_test(model: Option<String>) -> Result<Value, String> {
 async fn loomy_state() -> Value {
     loomy::state().await
 }
-
 #[tauri::command]
 async fn loomy_login() -> Result<Value, String> {
     loomy::login_start().await
@@ -2012,6 +2072,17 @@ pub fn run() {
             antigravity_quota,
             antigravity_save,
             antigravity_test,
+            croli_state,
+            croli_login_start,
+            croli_login_open,
+            croli_login_poll,
+            croli_login_cancel,
+            croli_switch,
+            croli_remove,
+            croli_checkin,
+            croli_models,
+            croli_inject,
+            croli_probe,
             loomy_state,
             loomy_login,
             loomy_login_status,

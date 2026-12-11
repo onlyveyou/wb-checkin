@@ -35,6 +35,12 @@ import type {
   LoomyCheckin,
   LoomyCheckinResult,
   LoomyState,
+  CroliState,
+  CroliLoginStart,
+  CroliLoginPoll,
+  CroliCheckinResult,
+  CroliModelsResult,
+  CroliInjectResult,
   InjectConfig,
   InjectEntry,
   OAuthPoll,
@@ -523,6 +529,43 @@ export const loomyLogout = () => invoke<{ ok: boolean }>("loomy_logout");
 
 export const loomyTest = (model?: string) =>
   invoke<FreeHubTestResult>("loomy_test", { model: model ?? null });
+
+// ---------------------------------------------------------------------------
+// Croli：网页登录（Clerk OAuth + 本机回环）、多账号、积分与每日签到
+// ---------------------------------------------------------------------------
+
+export const croliState = () => invoke<CroliState>("croli_state");
+
+/** 申请一轮网页登录，返回浏览器该打开的地址 */
+export const croliLoginStart = () => invoke<CroliLoginStart>("croli_login_start");
+
+/** 打开登录页（只认本进程申请过的地址） */
+export const croliLoginOpen = (loginId: string) =>
+  invoke<void>("croli_login_open", { loginId });
+
+/** 轮询一次：回调到达后主进程会用 code 换 token */
+export const croliLoginPoll = (loginId: string) =>
+  invoke<CroliLoginPoll>("croli_login_poll", { loginId });
+
+export const croliLoginCancel = (loginId: string) =>
+  invoke<boolean>("croli_login_cancel", { loginId });
+
+export const croliSwitch = (id: string) => invoke<{ ok: boolean; activeId: string }>("croli_switch", { id });
+
+export const croliRemove = (id: string) =>
+  invoke<{ ok: boolean; activeId: string; left: number }>("croli_remove", { id });
+
+/** 每日签到：主进程先取任务清单找到签到任务，再提交 */
+export const croliCheckin = () => invoke<CroliCheckinResult>("croli_checkin");
+
+/** 当前账号能用的模型（读上游网关的 /v1/models） */
+export const croliModels = () => invoke<CroliModelsResult>("croli_models");
+
+/** 把当前账号的模型写进 WorkBuddy 的 models.json */
+export const croliInject = () => invoke<CroliInjectResult>("croli_inject");
+
+/** 诊断：两条上游接口的原始回答 */
+export const croliProbe = () => invoke<Record<string, unknown>>("croli_probe");
 
 /** 最近报错：国际版摆渡 + 8901 网关两路合并，时间倒序。 */
 export const errorsRecent = (limit = 30) =>

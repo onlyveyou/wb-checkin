@@ -27,7 +27,8 @@ type IconName =
   | "orcaterm"
   | "doubao"
   | "antigravity"
-  | "loomy";
+  | "loomy"
+  | "croli";
 
 const PATHS: Record<IconName, React.ReactNode> = {
   // 人形 + 对勾：账号签到
@@ -97,6 +98,14 @@ const PATHS: Record<IconName, React.ReactNode> = {
   loomy: (
     <>
       <path d="M12 3.4 13.9 9.3 19.8 11.2 13.9 13.1 12 19 10.1 13.1 4.2 11.2 10.1 9.3Z" />
+    </>
+  ),
+  // 三层叠片：Croli 里多条通道汇到一处
+  croli: (
+    <>
+      <path d="M12 3.8 20.2 8.2 12 12.6 3.8 8.2Z" />
+      <path d="m3.8 12.4 8.2 4.4 8.2-4.4" />
+      <path d="m3.8 16.6 8.2 4.4 8.2-4.4" />
     </>
   ),
 };

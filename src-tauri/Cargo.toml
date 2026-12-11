@@ -31,6 +31,9 @@ http-body-util = { version = "0.1", features = ["full"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 base64 = "0.22"
+# PKCE 的 code_challenge 用 S256，sha2 已在依赖树里（reqwest 的 rustls 带），
+# 显式声明只为把它固定住，不引入新的编译单元。
+sha2 = "0.10"
 # 菜单栏两行标题要绕过 Tauri 的 set_title 直接设 NSAttributedString，
 # 只用到 objc2 的 msg_send，不引入整套 objc2-app-kit（它已在依赖树里）。
 # libc 同样只在 macOS 用：内存/磁盘/网卡读数调 mach 的 host_statistics64、
