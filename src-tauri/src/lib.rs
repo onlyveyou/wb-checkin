@@ -213,6 +213,9 @@ async fn run_cycle(app: Option<tauri::AppHandle>, with_growth: bool) -> Value {
     if let Some(handle) = app.as_ref() {
         let _ = handle.emit("checkin://finished", summary.clone());
     }
+    // 签到结果马上反映到菜单栏那两行上，不用等下一轮轮询
+    #[cfg(target_os = "macos")]
+    tray_overview_refresh();
     summary
 }
 
@@ -248,6 +251,11 @@ fn spawn_scheduler(app: tauri::AppHandle) {
 
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+
+            // 菜单栏那两行数据跟着这个节拍走：跨天后「今日已签」要归零，
+            // 别等到用户手动签到才更新。
+            #[cfg(target_os = "macos")]
+            tray_overview_refresh();
 
             let config = paths::load_config();
             let today = paths::today_local();
@@ -1809,6 +1817,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_tray_icon_event(tray_icon_event)
         .build(app)?;
 
+    // 两份菜单都挂好了，立刻填一次真实数据（此前是占位文字）
+    tray_overview_refresh();
+
     Ok(())
 }
 
@@ -1856,15 +1867,118 @@ pub(crate) fn tray_metrics_update(info: &str, net: &str) {
     let _ = net_item.set_text(net_text);
 }
 
+/// macOS 右键菜单顶部的两行数据（只读项）。
+///
+/// 两个托盘图标各有一份菜单，所以存成 Vec，刷新时逐份改文字 ——
+/// 重建菜单会让正打开的菜单闪一下，能 set_text 就别重建。
+#[cfg(target_os = "macos")]
+static TRAY_OVERVIEW: std::sync::Mutex<Vec<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 菜单里那两行写什么。只读本地账号文件，不发任何请求。
+#[cfg(target_os = "macos")]
+fn checkin_overview() -> (String, String) {
+    use chrono::TimeZone as _;
+
+    let accounts = store::view_all();
+    if accounts.is_empty() {
+        return ("还没有账号".to_string(), "从主窗口添加".to_string());
+    }
+
+    let today = paths::today_local();
+    let total = accounts.len();
+    let (mut done, mut failed) = (0usize, 0usize);
+    let mut latest: Option<i64> = None;
+
+    for item in &accounts {
+        let date = item
+            .get("lastCheckinDate")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if date == today {
+            match item
+                .get("lastCheckinResult")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "ok" | "already" => done += 1,
+                "error" => failed += 1,
+                _ => {}
+            }
+        }
+        if let Some(at) = item.get("lastCheckinAt").and_then(Value::as_i64) {
+            latest = Some(latest.map_or(at, |prev| prev.max(at)));
+        }
+    }
+
+    let pending = total.saturating_sub(done + failed);
+    let mut line = format!("共 {total} 个账号 · 今日已签 {done}");
+    if failed > 0 {
+        line.push_str(&format!(" · 失败 {failed}"));
+    }
+    if pending > 0 {
+        line.push_str(&format!(" · 待签 {pending}"));
+    }
+
+    let note = match latest {
+        Some(at) if at > 0 => match chrono::Local.timestamp_millis_opt(at).single() {
+            Some(stamp) => format!("最近一次 {}", stamp.format("%m-%d %H:%M")),
+            None => "最近一次 时间未知".to_string(),
+        },
+        _ => "今天还没签到".to_string(),
+    };
+
+    (line, note)
+}
+
+/// 把 `checkin_overview()` 的结果写到两份菜单里。
+#[cfg(target_os = "macos")]
+pub(crate) fn tray_overview_refresh() {
+    let targets: Vec<_> = match TRAY_OVERVIEW.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return,
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let (line, note) = checkin_overview();
+    for (first, second) in targets {
+        let _ = first.set_text(line.clone());
+        let _ = second.set_text(note.clone());
+    }
+}
+
 /// macOS：两个图标共用同一套菜单项（各自建一份，NSMenu 只能挂在一个状态栏项上）。
 #[cfg(target_os = "macos")]
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let overview_item = MenuItem::with_id(app, "overview-line", "正在统计签到…", false, None::<&str>)?;
+    let overview_note = MenuItem::with_id(app, "overview-note", "", false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let checkin_item = MenuItem::with_id(app, "checkin", "立即签到全部账号", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 WB 签到", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
+    let separator2 = PredefinedMenuItem::separator(app)?;
 
-    Menu::with_items(app, &[&show_item, &checkin_item, &separator, &quit_item])
+    if let Ok(mut guard) = TRAY_OVERVIEW.lock() {
+        // 同一位置反复建菜单时先摘掉旧项，免得越积越多
+        if guard.len() >= 2 {
+            guard.remove(0);
+        }
+        guard.push((overview_item.clone(), overview_note.clone()));
+    }
+
+    Menu::with_items(
+        app,
+        &[
+            &overview_item,
+            &overview_note,
+            &separator,
+            &show_item,
+            &checkin_item,
+            &separator2,
+            &quit_item,
+        ],
+    )
 }
 
 /// Windows：右键菜单顶部先列当前指标（只读、禁用态），再接操作项。
