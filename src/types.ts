@@ -606,6 +606,53 @@ export interface WbaiLoginPoll {
   expiresIn: number;
 }
 
+/** 国际版账号余额。字段口径与国内版 `CreditItem` 一致，只多了 id 与 label。 */
+export interface WbaiCreditRow {
+  id?: string | null;
+  label?: string | null;
+  ok: boolean;
+  message?: string | null;
+  total?: number | null;
+  remain?: number | null;
+  used?: number | null;
+  unit?: string | null;
+  nearestExpiry?: string | null;
+}
+
+export interface WbaiCredits {
+  ok: boolean;
+  items: WbaiCreditRow[];
+  message?: string | null;
+  finishedAt?: number | null;
+}
+
+/** 按日合并后的用量。`count` 是请求条数，`credit` 是消耗的积分。 */
+export interface WbaiUsageDay {
+  date: string;
+  credit: number;
+  count: number;
+}
+
+export interface WbaiUsageRow {
+  id?: string | null;
+  label?: string | null;
+  ok: boolean;
+  message?: string | null;
+  today: number;
+  week: number;
+  month: number;
+  requests: number;
+}
+
+export interface WbaiUsage {
+  ok: boolean;
+  accounts: WbaiUsageRow[];
+  days: WbaiUsageDay[];
+  counts?: { today: number; week: number; month: number };
+  message?: string | null;
+  finishedAt?: number | null;
+}
+
 export interface WbaiImportResult {
   ok?: boolean;
   count?: number;

@@ -1481,6 +1481,18 @@ fn wbai_account() -> Value {
     wbai::account()
 }
 
+/// 国际版账号的余额：走国际版域名上的同一套计费接口。
+#[tauri::command]
+async fn wbai_credits() -> Value {
+    wbai::credits().await
+}
+
+/// 最近 30 天用量，credit 与请求条数各一份，按日合并。
+#[tauri::command]
+async fn wbai_usage() -> Value {
+    wbai::usage().await
+}
+
 #[tauri::command]
 async fn wbai_start() -> Result<Value, String> {
     wbai::start().await
@@ -2219,6 +2231,8 @@ pub fn run() {
             ferry_logs,
             wbai_status,
             wbai_account,
+            wbai_credits,
+            wbai_usage,
             wbai_switch_account,
             wbai_remove_account,
             wbai_start,

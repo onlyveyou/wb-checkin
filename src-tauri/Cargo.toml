@@ -1,6 +1,6 @@
 [package]
 name = "wb-checkin"
-version = "1.4.0"
+version = "1.4.1"
 description = "WB 签到 —— WorkBuddy / CodeBuddy 多账号每日自动签到"
 authors = ["you"]
 edition = "2021"

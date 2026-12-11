@@ -55,6 +55,8 @@ import type {
   SysMetrics,
   UsageSummary,
   WbaiAccount,
+  WbaiCredits,
+  WbaiUsage,
   WbaiImportResult,
   WbaiLoginPoll,
   WbaiModels,
@@ -315,6 +317,12 @@ export const axRunExpert = (
 export const wbaiStatus = () => invoke<WbaiStatus>("wbai_status");
 
 export const wbaiAccount = () => invoke<WbaiAccount>("wbai_account");
+
+/** 国际版账号余额。全部账号一次查完，失败的在 items 里单独带 message。 */
+export const wbaiCredits = () => invoke<WbaiCredits>("wbai_credits");
+
+/** 最近 30 天用量：credit 与请求条数各一份，已按日合并。 */
+export const wbaiUsage = () => invoke<WbaiUsage>("wbai_usage");
 
 export const wbaiStart = () => invoke<WbaiStatus>("wbai_start");
 

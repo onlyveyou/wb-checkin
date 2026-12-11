@@ -350,6 +350,9 @@ pub async fn fetch_usage(account: &Value) -> Value {
         .unwrap_or_default();
 
     let mut daily: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    // 逐请求条数按日计数。国际版的免费模型不计费，credit 常年是 0，
+    // 只有条数能说明「今天到底用了多少」。
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut requests = 0usize;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &rows {
@@ -367,7 +370,8 @@ pub async fn fetch_usage(account: &Value) -> Value {
             }
         }
         requests += 1;
-        *daily.entry(date).or_insert(0.0) += credit;
+        *daily.entry(date.clone()).or_insert(0.0) += credit;
+        *counts.entry(date).or_insert(0) += 1;
     }
 
     let mut days: Vec<Value> = Vec::new();
@@ -375,7 +379,12 @@ pub async fn fetch_usage(account: &Value) -> Value {
         let date = today - chrono::Duration::days(offset);
         let key = date.format("%Y-%m-%d").to_string();
         let credit = daily.get(&key).copied().unwrap_or(0.0);
-        days.push(json!({ "date": key, "credit": (credit * 100.0).round() / 100.0 }));
+        let count = counts.get(&key).copied().unwrap_or(0);
+        days.push(json!({
+            "date": key,
+            "credit": (credit * 100.0).round() / 100.0,
+            "count": count,
+        }));
     }
 
     let sum = |count: i64| -> f64 {
@@ -385,6 +394,13 @@ pub async fn fetch_usage(account: &Value) -> Value {
             .filter_map(|day| day.get("credit").and_then(Value::as_f64))
             .sum::<f64>()
     };
+    let sum_count = |count: i64| -> i64 {
+        days.iter()
+            .rev()
+            .take(count as usize)
+            .filter_map(|day| day.get("count").and_then(Value::as_i64))
+            .sum::<i64>()
+    };
 
     json!({
         "ok": true,
@@ -393,6 +409,12 @@ pub async fn fetch_usage(account: &Value) -> Value {
         "week": ((sum(7)) * 100.0).round() / 100.0,
         "month": ((sum(USAGE_WINDOW_DAYS)) * 100.0).round() / 100.0,
         "requests": requests,
+        // 条数口径的三档合计，国际版面板直接用这三个数。
+        "counts": {
+            "today": sum_count(1),
+            "week": sum_count(7),
+            "month": sum_count(USAGE_WINDOW_DAYS),
+        },
     })
 }
 

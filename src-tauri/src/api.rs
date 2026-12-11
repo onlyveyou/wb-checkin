@@ -9,7 +9,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const DEFAULT_BASE: &str = "https://www.codebuddy.cn";
-const ALLOWED_HOSTS: [&str; 2] = ["www.codebuddy.cn", "www.workbuddy.cn"];
+/// 国内版两个域名 + 国际版。国际版专属 `wbai` 模块的账号要在同一个计费接口
+/// 上查余额与用量，两者返回结构一致，所以走同一套请求代码，靠 domain 选域名。
+const ALLOWED_HOSTS: [&str; 3] = ["www.codebuddy.cn", "www.workbuddy.cn", "www.workbuddy.ai"];
 const PLUGIN_PREFIX: &str = "/v2/plugin";
 const METER_PREFIX: &str = "/v2/billing/meter";
 const USER_AGENT: &str =

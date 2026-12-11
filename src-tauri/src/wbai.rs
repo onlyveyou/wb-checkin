@@ -1489,6 +1489,138 @@ fn account_view(store: &Store) -> Value {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 余额与用量
+//
+// 国际版与国内版用的是同一套计费接口（`/billing/meter/*`），返回结构逐字段一致，
+// 差别只在域名。所以不另写一套解析，把登录态包成 `credits` 模块认得的账号形状
+// （它按 `domain` 选域名）直接复用即可 —— 实测 `get-user-resource-summary` 与
+// `get-user-request-usage` 在国际版域名上都能正常返回。
+// ---------------------------------------------------------------------------
+
+/// 把一条国际版登录记录包成 `credits` / `api` 模块认得的账号形状。
+fn credit_account(entry: &Value) -> Value {
+    json!({
+        "id": entry.get("id").cloned().unwrap_or(Value::Null),
+        "label": entry.get("account").cloned().unwrap_or(Value::Null),
+        "access_token": entry.get("accessToken").cloned().unwrap_or(Value::Null),
+        "domain": "www.workbuddy.ai",
+    })
+}
+
+fn credit_accounts() -> Vec<Value> {
+    read_store().accounts.iter().map(credit_account).collect()
+}
+
+/// 全部账号的余额。
+pub async fn credits() -> Value {
+    let accounts = credit_accounts();
+    if accounts.is_empty() {
+        return json!({ "ok": false, "items": [], "message": "还没有登录账号" });
+    }
+
+    let mut items = Vec::new();
+    for account in &accounts {
+        let mut outcome = crate::credits::fetch(account).await;
+        // `patch` 是续期后的新 token，属于本地凭据，不能随结果交给前端。
+        if let Some(map) = outcome.as_object_mut() {
+            map.remove("patch");
+        }
+        items.push(json!({
+            "id": account.get("id").cloned().unwrap_or(Value::Null),
+            "label": account.get("label").cloned().unwrap_or(Value::Null),
+            "ok": outcome.get("ok").cloned().unwrap_or(json!(false)),
+            "message": outcome.get("message").cloned().unwrap_or(Value::Null),
+            "total": outcome.get("total").cloned().unwrap_or(Value::Null),
+            "remain": outcome.get("remain").cloned().unwrap_or(Value::Null),
+            "used": outcome.get("used").cloned().unwrap_or(Value::Null),
+            "unit": outcome.get("unit").cloned().unwrap_or(Value::Null),
+            "nearestExpiry": outcome.get("nearestExpiry").cloned().unwrap_or(Value::Null),
+            "packages": outcome.get("packages").cloned().unwrap_or(json!([])),
+        }));
+    }
+
+    json!({ "ok": true, "items": items, "finishedAt": crate::paths::now_ms() })
+}
+
+/// 全部账号的最近 30 天用量，按日合并。
+///
+/// credit 与请求条数各留一份：国际版的免费模型不计费，`credit` 常年贴着 0，
+/// 界面上要能按条数看活跃度。
+pub async fn usage() -> Value {
+    let accounts = credit_accounts();
+    if accounts.is_empty() {
+        return json!({ "ok": false, "accounts": [], "days": [], "message": "还没有登录账号" });
+    }
+
+    let mut day_credit: std::collections::BTreeMap<String, f64> = Default::default();
+    let mut day_count: std::collections::BTreeMap<String, i64> = Default::default();
+    let mut rows = Vec::new();
+
+    for account in &accounts {
+        let outcome = crate::credits::fetch_usage(account).await;
+        let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let counts = outcome.get("counts").cloned().unwrap_or(json!({}));
+        rows.push(json!({
+            "id": account.get("id").cloned().unwrap_or(Value::Null),
+            "label": account.get("label").cloned().unwrap_or(Value::Null),
+            "ok": ok,
+            "message": outcome.get("message").cloned().unwrap_or(Value::Null),
+            "today": counts.get("today").cloned().unwrap_or(json!(0)),
+            "week": counts.get("week").cloned().unwrap_or(json!(0)),
+            "month": counts.get("month").cloned().unwrap_or(json!(0)),
+            "requests": outcome.get("requests").cloned().unwrap_or(json!(0)),
+        }));
+
+        let Some(days) = outcome.get("days").and_then(Value::as_array) else {
+            continue;
+        };
+        for day in days {
+            let Some(date) = day.get("date").and_then(Value::as_str) else {
+                continue;
+            };
+            *day_credit.entry(date.to_string()).or_insert(0.0) +=
+                day.get("credit").and_then(Value::as_f64).unwrap_or(0.0);
+            *day_count.entry(date.to_string()).or_insert(0) +=
+                day.get("count").and_then(Value::as_i64).unwrap_or(0);
+        }
+    }
+
+    let days: Vec<Value> = day_credit
+        .keys()
+        .map(|date| {
+            json!({
+                "date": date,
+                "credit": ((day_credit.get(date).copied().unwrap_or(0.0)) * 100.0).round() / 100.0,
+                "count": day_count.get(date).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let (today_count, week_count, month_count) = (
+        count_sum(&days, 1),
+        count_sum(&days, 7),
+        count_sum(&days, days.len()),
+    );
+
+    json!({
+        "ok": true,
+        "accounts": rows,
+        "days": days,
+        "counts": { "today": today_count, "week": week_count, "month": month_count },
+        "finishedAt": crate::paths::now_ms(),
+    })
+}
+
+/// 尾部 N 天的请求条数合计。
+fn count_sum(days: &[Value], take: usize) -> i64 {
+    let slice = days.len().saturating_sub(take);
+    days[slice..]
+        .iter()
+        .filter_map(|day| day.get("count").and_then(Value::as_i64))
+        .sum()
+}
+
 /// 切换当前账号。切换只影响之后的请求，正在跑的流式回答不打断。
 pub fn switch_account(id: &str) -> Result<Value, String> {
     let mut store = read_store();

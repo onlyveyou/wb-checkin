@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../api";
-import type { WbaiAccountEntry, WbaiModels, WbaiStatus, WbaiVerdict } from "../types";
+import type {
+  WbaiAccountEntry,
+  WbaiCreditRow,
+  WbaiCredits,
+  WbaiModels,
+  WbaiStatus,
+  WbaiUsage,
+  WbaiVerdict,
+} from "../types";
 import { ErrorList } from "./ErrorList";
 
 const POLL_MS = 2500;
@@ -51,6 +59,17 @@ function formatContext(tokens?: number | null): string {
   return `${Math.round(tokens / 1000)}K`;
 }
 
+/** 余额从个位到几千，保留两位小数并加千分位便于扫读。 */
+function formatAmount(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) {
+    return "—";
+  }
+  return value.toLocaleString("zh-CN", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+}
+
 /**
  * 国际版摆渡面板。
  *
@@ -79,6 +98,11 @@ export default function WbaiPanel({
   const [ferryOn, setFerryOn] = useState(false);
   /// 正在等待浏览器登录时的会话。为 null 表示没有进行中的登录。
   const [login, setLogin] = useState<{ id: string; expiresIn: number } | null>(null);
+  /// 余额与用量都要发网络请求，点一次查一次，不挂在 2.5 秒的状态轮询上。
+  const [credits, setCredits] = useState<WbaiCredits | null>(null);
+  const [creditsBusy, setCreditsBusy] = useState(false);
+  const [usage, setUsage] = useState<WbaiUsage | null>(null);
+  const [usageBusy, setUsageBusy] = useState(false);
   const activeRef = useRef(active);
   activeRef.current = active;
 
@@ -89,6 +113,30 @@ export default function WbaiPanel({
       setAccounts(info.accounts ?? []);
     } catch (error) {
       onError(String(error));
+    }
+  }, [onError]);
+
+  /// 余额：一次查全部账号。只读接口，不消耗积分。
+  const loadCredits = useCallback(async () => {
+    setCreditsBusy(true);
+    try {
+      setCredits(await api.wbaiCredits());
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setCreditsBusy(false);
+    }
+  }, [onError]);
+
+  /// 用量：最近 30 天逐请求明细，后端按日合并。
+  const loadUsage = useCallback(async () => {
+    setUsageBusy(true);
+    try {
+      setUsage(await api.wbaiUsage());
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setUsageBusy(false);
     }
   }, [onError]);
 
@@ -112,13 +160,15 @@ export default function WbaiPanel({
     }
     pull();
     pullCatalog();
+    loadCredits();
+    loadUsage();
     const timer = window.setInterval(() => {
       if (activeRef.current) {
         pull();
       }
     }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [active, pull, pullCatalog]);
+  }, [active, pull, pullCatalog, loadCredits, loadUsage]);
 
   useEffect(() => {
     if (!active) {
@@ -164,6 +214,8 @@ export default function WbaiPanel({
         if (poll.status === "ok") {
           setNotice(poll.account ? `已登录 ${poll.account}` : "已登录");
           await pull();
+          void loadCredits();
+          void loadUsage();
         } else {
           onError(poll.error ?? "登录失败");
         }
@@ -179,7 +231,7 @@ export default function WbaiPanel({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [loginId, pull, onError]);
+  }, [loginId, pull, loadCredits, loadUsage, onError]);
 
   const run = async (name: string, action: () => Promise<unknown>) => {
     setBusy(name);
@@ -187,6 +239,11 @@ export default function WbaiPanel({
     try {
       await action();
       await Promise.all([pull(), pullCatalog()]);
+      // 账号集合变了（切换 / 移除 / 退出）才重查余额与用量；只改模型勾选时不必。
+      if (/^(switch|remove|logout)/.test(name)) {
+        void loadCredits();
+        void loadUsage();
+      }
     } catch (error) {
       onError(String(error));
     } finally {
@@ -244,6 +301,33 @@ export default function WbaiPanel({
   const models = catalog?.models ?? [];
   const selected = catalog?.selected ?? 0;
 
+  const creditRows = credits?.items ?? [];
+  const remainTotal = creditRows.reduce(
+    (sum, row) => sum + (row.ok ? row.remain ?? 0 : 0),
+    0,
+  );
+  const todayRequests = usage?.counts?.today ?? 0;
+  const recentDays = (usage?.days ?? []).slice(-14);
+  const maxCount = Math.max(...recentDays.map((day) => day.count), 1);
+  const creditSum = (usage?.days ?? []).reduce((sum, day) => sum + day.credit, 0);
+  const creditsReady = creditRows.some((row) => row.ok);
+  const creditOf = (id: string): WbaiCreditRow | null =>
+    creditRows.find((row) => row.id === id) ?? null;
+  const creditLabel = (id: string): string => {
+    if (creditsBusy) {
+      return "查询中";
+    }
+    const row = creditOf(id);
+    if (!row) {
+      return "查余额";
+    }
+    return row.ok ? `剩余 ${formatAmount(row.remain)}` : "查询失败";
+  };
+  const creditTone = (id: string): string => {
+    const row = creditOf(id);
+    return row && !row.ok ? " danger" : "";
+  };
+
   return (
     <>
       <div className="ferry-head">
@@ -286,6 +370,45 @@ export default function WbaiPanel({
         </div>
       </div>
 
+      <div className="overview">
+        <div className="stat">
+          <div className="value">{accounts.length}</div>
+          <div className="label">账号总数</div>
+        </div>
+        <div className="stat">
+          <div className="value">{creditsReady ? formatAmount(remainTotal) : "—"}</div>
+          <div className="label">
+            <span className="dot ok" />
+            剩余额度
+          </div>
+        </div>
+        <div className="stat">
+          <div className="value">{usage ? todayRequests : "—"}</div>
+          <div className="label">今日请求</div>
+        </div>
+        <div className="spacer" />
+        <div className="ov-actions">
+          <button
+            className="btn"
+            onClick={loadCredits}
+            disabled={creditsBusy || accounts.length === 0}
+            title="查询所有账号的余额（只读，不消耗额度）"
+          >
+            {creditsBusy && <span className="spin" />}
+            {creditsBusy ? "查询中" : "刷新余额"}
+          </button>
+          <button
+            className="btn"
+            onClick={loadUsage}
+            disabled={usageBusy || accounts.length === 0}
+            title="拉取最近 30 天的逐请求记录，本地按日汇总"
+          >
+            {usageBusy && <span className="spin" />}
+            {usageBusy ? "查询中" : "刷新用量"}
+          </button>
+        </div>
+      </div>
+
       {notice && <div className="ferry-note">{notice}</div>}
 
       {running && ferryOn && (
@@ -320,6 +443,19 @@ export default function WbaiPanel({
               </div>
             </div>
             <div className="acct-actions">
+              <button
+                className={`btn sm credits${creditTone(item.id)}`}
+                disabled={busy !== null || creditsBusy}
+                onClick={loadCredits}
+                title={
+                  creditsBusy
+                    ? "正在查询余额"
+                    : creditOf(item.id)?.message || "查询这个账号的余额（只读，不消耗额度）"
+                }
+              >
+                {creditsBusy && <span className="spin" />}
+                {creditLabel(item.id)}
+              </button>
               {item.current ? (
                 <button
                   className="btn sm"
@@ -394,9 +530,85 @@ export default function WbaiPanel({
       </div>
 
       <div className="section-head">
+        <h2>请求趋势</h2>
+        <span className="sub">最近 30 天 · 按请求次数统计</span>
+      </div>
+      <div className="panel">
+        {!usage || usage.days.length === 0 ? (
+          <div className="empty">
+            <div className="hint">
+              {usageBusy
+                ? "正在拉取用量…"
+                : usage?.message || "还没有用量数据，点上方「刷新用量」拉取最近 30 天记录"}
+            </div>
+          </div>
+        ) : (
+          <div className="trend">
+            <div className="trend-stats">
+              <div className="trend-stat">
+                <div className="value">{todayRequests}</div>
+                <div className="label">今日请求</div>
+              </div>
+              <div className="trend-stat">
+                <div className="value">{usage.counts?.week ?? 0}</div>
+                <div className="label">近 7 天</div>
+              </div>
+              <div className="trend-stat">
+                <div className="value">{usage.counts?.month ?? 0}</div>
+                <div className="label">近 30 天</div>
+              </div>
+            </div>
+
+            <div className="trend-bars">
+              {recentDays.map((day) => (
+                <div
+                  className="trend-col"
+                  key={day.date}
+                  title={`${day.date}：${day.count} 次请求 · ${formatAmount(day.credit)} credit`}
+                >
+                  <div
+                    className={`trend-bar${day.count > 0 ? "" : " zero"}`}
+                    style={{ height: `${Math.max(2, (day.count / maxCount) * 100)}%` }}
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="trend-axis">
+              {recentDays.map((day, index) => (
+                <span key={day.date}>{index % 3 === 0 ? day.date.slice(5) : ""}</span>
+              ))}
+            </div>
+
+            <div className="trend-rows">
+              <div className="trend-row head">
+                <span className="who">账号</span>
+                <span className="num">今日</span>
+                <span className="num">7 日</span>
+                <span className="num">30 日</span>
+              </div>
+              {usage.accounts.map((row) => (
+                <div className="trend-row" key={row.id ?? ""}>
+                  <span className="who">{row.label ?? row.id ?? "—"}</span>
+                  <span className="num">{row.ok ? row.today : "—"}</span>
+                  <span className="num">{row.ok ? row.week : "—"}</span>
+                  <span className="num">{row.ok ? row.month : "—"}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="path" style={{ marginTop: 8 }}>
+              免费模型不计费，30 天 credit 合计只有 {formatAmount(creditSum)}，
+              所以这张图按请求条数看活跃度；单日最高的那天不代表最贵。
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="section-head">
         <h2>模型</h2>
         <span className="sub">{catalog?.source ?? "正在读取模型目录…"}</span>
       </div>
+
       <div className="panel">
         {models.length === 0 ? (
           <div className="empty">
