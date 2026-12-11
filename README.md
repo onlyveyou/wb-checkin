@@ -57,6 +57,8 @@ curl -fsSL https://raw.githubusercontent.com/onlyveyou/wb-checkin/main/install.s
 sudo xattr -dr com.apple.quarantine /Applications/WB-Checkin.app
 ```
 
+GitHub 下载不动的话有个镜像：[WorkBuddy 资料库](https://www.workbuddy.cn/space/d/R6G1uTCOcgi1HiwfUSRN56?shareId=11776f5b-9cac-4af0-ba4e-25582244a3d7&activity_share_code=36680f54618a781fe7745b24ea717af6)，不用登录，里面是同一份通用 dmg，下载前看一眼标签上的版本号。
+
 **macOS · 方式三：自己编译**（产物没有隔离属性，也就用不着签名）
 
 需要 Node 18+ 与 Rust 工具链。先把内置网关要用的 node 二进制取下来（100MB+，不进仓库）：
