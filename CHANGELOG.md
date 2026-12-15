@@ -7,6 +7,18 @@
 
 ## [未发布]
 
+## [1.4.7] - 2026-12-15
+
+### 新增
+
+### 变更
+
+- 登录态文件定位补上客户端 5.13 迁移后的新位置 `~/.workbuddy/auth/workbuddy-desktop.info`（国际版 `~/.workbuddy-ai/auth/` 同样列在前面）；存在 `.migrated` 标记而文件暂缺时也认这里，不再回退旧路径
+
+### 修复
+
+- **切换成功提示但额度/身份不生效**：客户端把登录态迁到 `~/.workbuddy/auth/` 后，旧位置 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` 仍留在原地不再更新，WB-Checkin 候选只列旧目录而一直写到那份过期副本（写后校验也通过）—— 客户端读的是新文件，切换/只换额度自然没变化。现在 `auth_file_path()` 优先取迁移后的新位置，导入、切换、身份识别、用量同步与「登录态目录可写」检查一并跟上
+
 ## [1.4.6] - 2026-12-15
 
 ### 新增

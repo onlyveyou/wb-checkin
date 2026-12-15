@@ -85,7 +85,30 @@ fn user_data_root() -> PathBuf {
     home_dir().join(".local").join("share")
 }
 
-/// 登录态文件的候选路径（按优先级）。
+/// 客户端 5.13 起登录态迁到了用户主目录：`~/.workbuddy/auth/workbuddy-desktop.info`
+/// （旧位置 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` 的文件
+/// 迁走后还留在原地、不再更新，旁边另留一个 `workbuddy-desktop.info.migrated` 标记）。
+/// 新版位置必须排最前 —— 否则找到的是旧文件，写入校验也能过，客户端读的却是新文件，
+/// 表现为「提示成功但切换/只换额度完全没生效」。
+const MIGRATED_DATA_DIRS: &[&str] = &[".workbuddy", ".workbuddy-ai"];
+const MIGRATED_AUTH_SUBPATH: &str = "auth/workbuddy-desktop.info";
+
+/// 新版登录态文件候选（按优先级）。
+fn migrated_auth_candidates() -> Vec<PathBuf> {
+    MIGRATED_DATA_DIRS
+        .iter()
+        .map(|dir| home_dir().join(dir).join(MIGRATED_AUTH_SUBPATH))
+        .collect()
+}
+
+/// 客户端迁移登录态后留下的标记：`workbuddy-desktop.info.migrated`。
+fn auth_migrated_marker(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".migrated");
+    PathBuf::from(name)
+}
+
+/// 旧位置（`Application Support/<数据目录>/Data/Public/auth/...`）的候选，按优先级。
 fn auth_file_candidates() -> Vec<PathBuf> {
     let root = user_data_root();
     CLIENT_DATA_DIRS
@@ -192,6 +215,11 @@ pub fn probe() -> Value {
     }
 
     let mut auth_files: Vec<String> = Vec::new();
+    for path in migrated_auth_candidates() {
+        if path.is_file() {
+            auth_files.push(path.to_string_lossy().into_owned());
+        }
+    }
     for data_root in &data_roots {
         for path in auth_files_in(data_root) {
             let text = path.to_string_lossy().into_owned();
@@ -226,12 +254,25 @@ fn scan_data_root_for_auth() -> Option<PathBuf> {
 
 /// 官方登录态文件路径。
 ///
-/// 解析顺序：设置里手填的路径 → 已知数据目录名里存在的那个 → 目录扫描 →
-/// 候选里第一个扫到文件的那个 → 第一个候选（用于尚未登录过、需要提示用户先登录的场景）。
+/// 解析顺序：设置里手填的路径 → 客户端迁移后的新位置（存在文件，或留下迁移标记
+/// 说明客户端已改用这里、只是暂时未登录） → 旧位置里存在的那个 → 目录扫描 →
+/// 旧候选里第一个扫到文件的那个 → 第一个候选（用于尚未登录过、需要提示用户先登录的场景）。
 pub fn auth_file_path() -> PathBuf {
     let custom = crate::paths::load_config().client_auth_file;
     if !custom.trim().is_empty() {
         return crate::paths::expand_tilde(&custom);
+    }
+
+    let migrated = migrated_auth_candidates();
+    if let Some(found) = migrated.iter().find(|path| path.exists()) {
+        return found.clone();
+    }
+    // 迁移标记在而文件不在：客户端已改用新位置（未登录/已登出），不能回退到旧文件。
+    if let Some(found) = migrated
+        .iter()
+        .find(|path| auth_migrated_marker(path).exists())
+    {
+        return found.clone();
     }
 
     let candidates = auth_file_candidates();
@@ -1445,8 +1486,13 @@ mod tests {
     #[test]
     fn auth_file_path_points_at_official_location() {
         let path = auth_file_path().to_string_lossy().to_string();
-        assert!(path.contains("CodeBuddyExtension"), "路径异常: {path}");
         assert!(path.ends_with("workbuddy-desktop.info"), "路径异常: {path}");
+        assert!(
+            path.contains("/.workbuddy/auth/")
+                || path.contains("/.workbuddy-ai/auth/")
+                || path.contains("CodeBuddyExtension"),
+            "路径异常: {path}"
+        );
     }
 
     #[test]
