@@ -434,14 +434,11 @@ fn describe(element: AXUIElementRef) -> Node {
 // ---------------------------------------------------------------------------
 
 /// 客户端主进程的 pid。只认主 bundle，渲染/网络/GPU 子进程挂的是 WebKit 的 id。
+///
+/// 走 `paths::processes_matching` 而不是 pgrep：macOS 27 上 pgrep 会漏掉
+/// WorkBuddy 5.13 的主进程，界面自动化随之找不到目标窗口。
 pub fn client_pid() -> Option<u32> {
-    let output = std::process::Command::new("pgrep")
-        .arg("-f")
-        .arg("WorkBuddy.app/Contents/MacOS")
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace().next()?.parse::<u32>().ok()
+    crate::paths::processes_matching("WorkBuddy.app/Contents/MacOS").into_iter().next()
 }
 
 fn app_element(pid: u32) -> Option<AXUIElementRef> {

@@ -215,6 +215,14 @@ export default function SwitchDialog({ account, currentName, onClose, onDone }: 
             </div>
           )}
 
+          {blocked && preflight && (
+            <div className="note danger">
+              {!preflight.clientInstalled
+                ? "现在不能切换：没找到 WorkBuddy 客户端。请确认它装在 /Applications，或在设置里填客户端路径。"
+                : "现在不能切换：登录态目录不可写。请到「系统设置 → 隐私与安全性 → App 管理」允许本 App；授权后仍不可写就确认 WorkBuddy 能正常登录（存在登录态文件）。"}
+            </div>
+          )}
+
           {!creditsOnly && (
             <label className="toggle-row">
               <input

@@ -1131,11 +1131,8 @@ fn inject_workbuddy_models_inner() -> Result<(String, PathBuf, usize), String> {
 fn workbuddy_running() -> bool {
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/pgrep")
-            .args(["-f", "WorkBuddy.app/Contents/MacOS"])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+        // pgrep 在 macOS 27 上漏新客户端主进程，统一用 ps 扫描
+        !crate::paths::processes_matching("WorkBuddy.app/Contents/MacOS").is_empty()
     }
     #[cfg(target_os = "windows")]
     {

@@ -459,6 +459,38 @@ pub fn save_config(config: &AppConfig) -> Result<(), String> {
     write_private(&config_file(), &text).map_err(|e| e.to_string())
 }
 
+/// 进程命令行里包含 `pattern` 的 pid 列表（macOS）。
+///
+/// 不能用 `pgrep -f`：macOS 27 上 WorkBuddy 5.13（Electron 37）的主进程
+/// 不在 pgrep 结果里 —— 实测 `pgrep -f /Applications/WorkBuddy.app/Contents/MacOS/Electron`
+/// 为空（连 `pgrep -x Electron` 也漏），而 `ps -axo pid=,command=` 能看到。
+/// 客户端进程探测一律走这里，否则「正在运行」被误判成「没在运行」：
+/// 切换时不退出旧进程、写完文件后 `open` 只把老窗口提到前台，表现就是
+/// 点了切换提示成功但额度/登录态完全不变。
+#[cfg(target_os = "macos")]
+pub fn processes_matching(pattern: &str) -> Vec<u32> {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let mut parts = line.splitn(2, |ch: char| ch.is_whitespace());
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            let command = parts.next()?;
+            if command.trim_start().contains(pattern) {
+                Some(pid)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

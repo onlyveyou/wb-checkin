@@ -408,16 +408,25 @@ fn run_cmd(program: &str, args: &[&str], timeout_secs: u64) -> Option<std::proce
 
 #[cfg(target_os = "macos")]
 fn matching_pids(pattern: &str) -> Vec<String> {
-    run_cmd("pgrep", &["-f", pattern], 5)
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    // 统一走 ps 扫描：pgrep 在 macOS 27 上会漏掉 WorkBuddy 5.13 主进程。
+    crate::paths::processes_matching(pattern)
+        .into_iter()
+        .map(|pid| pid.to_string())
+        .collect()
+}
+
+/// 给匹配 `pattern` 的进程发信号。`pkill -f` 与 `pgrep -f` 同一套匹配，
+/// 也会漏掉新客户端的主进程，所以先取 pid 再逐个 kill。
+#[cfg(target_os = "macos")]
+fn kill_matching(pattern: &str, signal: &str) {
+    let pids = crate::paths::processes_matching(pattern);
+    if pids.is_empty() {
+        return;
+    }
+    let pid_args: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let mut args: Vec<&str> = vec![signal];
+    args.extend(pid_args.iter().map(String::as_str));
+    let _ = run_cmd("/bin/kill", &args, 5);
 }
 
 /// 客户端主进程是否在运行。
@@ -482,11 +491,19 @@ pub(crate) fn close_client(timeout_secs: u64) -> Result<(), String> {
     }
 
     for pattern in [HELPER_PROCESS_PATTERN, MAIN_PROCESS_PATTERN] {
-        let _ = run_cmd("pkill", &["-f", pattern], 10);
+        kill_matching(pattern, "-TERM");
     }
 
     let budget = Duration::from_secs(timeout_secs.clamp(5, 60));
     if wait_for_processes_gone(MAIN_PROCESS_PATTERN, budget) {
+        let _ = wait_for_processes_gone(HELPER_PROCESS_PATTERN, Duration::from_secs(4));
+        return Ok(());
+    }
+
+    // 还能等到的就强杀一次：切换必须拿到干净的退出态，否则写进去的登录态会被旧进程覆盖
+    kill_matching(MAIN_PROCESS_PATTERN, "-KILL");
+    kill_matching(HELPER_PROCESS_PATTERN, "-KILL");
+    if wait_for_processes_gone(MAIN_PROCESS_PATTERN, Duration::from_secs(5)) {
         let _ = wait_for_processes_gone(HELPER_PROCESS_PATTERN, Duration::from_secs(4));
         return Ok(());
     }

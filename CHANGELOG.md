@@ -7,6 +7,20 @@
 
 ## [未发布]
 
+## [1.4.6] - 2026-12-15
+
+### 新增
+
+### 变更
+
+- 客户端进程探测从 `pgrep -f` 改为 `ps -axo pid=,command=` 自行匹配（`paths::processes_matching`）：macOS 27 上 pgrep 看不到 WorkBuddy 5.13 主进程（`/Applications/WorkBuddy.app/Contents/MacOS/Electron`），导致「正在运行」被误判为「没在运行」
+
+### 修复
+
+- **切换提示成功但客户端没变**：旧判定下 `close_client` 以为客户端没跑直接返回，写入登录态时客户端仍在运行，`open` 又只把旧窗口提到前台 —— 额度/登录身份都不生效。现在会真正退出旧进程（osascript → kill -TERM → 必要时 -KILL）再写入、重新启动
+- `axdrive::client_pid` 与 `freehub::workbuddy_running` 同步换掉 pgrep，修复界面自动化找不到 WorkBuddy 窗口、注入后「客户端是否运行」误报
+- 切换弹框被禁用时明确写出原因（找不到客户端 / 登录态目录不可写），不再静默无法点击
+
 ## [1.4.5] - 2026-12-15
 
 ### 新增
