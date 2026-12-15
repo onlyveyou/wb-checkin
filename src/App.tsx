@@ -240,6 +240,8 @@ export default function App() {
   const [creditsBusyId, setCreditsBusyId] = useState<string | null>(null);
   const [creditsLoadingAll, setCreditsLoadingAll] = useState(false);
   const [switchTarget, setSwitchTarget] = useState<Account | null>(null);
+  /** 因缺「App 管理」授权被拦下的切换目标：授权完成后接着打开切换弹框。 */
+  const [pendingSwitch, setPendingSwitch] = useState<Account | null>(null);
   /** 启动授权引导：缺系统权限时弹一次（每次启动都查，权限齐了不再弹）。 */
   const [permissionGuide, setPermissionGuide] = useState(false);
 
@@ -666,6 +668,25 @@ export default function App() {
     } catch (error) {
       setBanner({ kind: "danger", text: String(error) });
     }
+  };
+
+  /**
+   * 点「切换账号」先查授权：切号要改写 WorkBuddy 的登录态文件，缺「App 管理」
+   * 就先弹授权引导，别让人填完弹框再被禁用按钮拦住。授权完成挂回来后接着开切换弹框。
+   */
+  const openSwitch = async (account: Account) => {
+    try {
+      const status = await api.permissionsStatus();
+      const missing = status.items.some((item) => item.id === "app_management" && !item.ok);
+      if (missing) {
+        setPendingSwitch(account);
+        setPermissionGuide(true);
+        return;
+      }
+    } catch {
+      // 权限状态查不到时照常往下走，切换弹框自己还会做一次 preflight
+    }
+    setSwitchTarget(account);
   };
 
   const toggleAuto = async (next: boolean) => {
@@ -1279,7 +1300,7 @@ export default function App() {
                 onCheckin={() => runOne(account.id)}
                 onDelete={() => remove(account)}
                 onLoadCredits={() => loadCreditsOne(account.id)}
-                onSwitch={() => setSwitchTarget(account)}
+                onSwitch={() => void openSwitch(account)}
               />
             ))
           )}
@@ -1338,7 +1359,7 @@ export default function App() {
                           title={
                             ax && ax.windows > 0
                               ? "在客户端里召唤专家、发一句话，并等服务端确认进度 —— 抢前台 1~2 分钟"
-                              : "辅助功能未就绪，点一下会先带你去授权"
+                              : "界面控制权限未就绪，点一下会先带你去授权"
                           }
                           onClick={() => void runExperience(task, activePending.id)}
                         >
@@ -1520,7 +1541,7 @@ export default function App() {
                 「召唤专家」这类体验任务只有在客户端界面里真的说上一句才算数，接口代不了。
                 {isWindows
                   ? "Windows 上直接用系统自带的 UI Automation，不需要额外授权，只要客户端开着窗口就能用。"
-                  : "授权「辅助功能」之后，在「待体验」里点「去体验」就会替你打开专家页并发送一句话。"}
+                  : "在系统设置里授权界面控制权限之后，在「待体验」里点「去体验」就会替你打开专家页并发送一句话。"}
                 <br />
                 当前：
                 {ax === null
@@ -1540,7 +1561,7 @@ export default function App() {
                 <button
                   className="btn sm ghost"
                   onClick={() => setPermissionGuide(true)}
-                  title="重新打开启动授权引导：查看辅助功能与 App 管理是否已授权"
+                  title="重新打开授权引导：查看界面控制与 App 管理是否已授权"
                 >
                   授权引导
                 </button>
@@ -1748,7 +1769,24 @@ export default function App() {
       )}
 
       {/* 点推送卡片直接跳到报错的那一类模型所在页 */}
-      {permissionGuide && <PermissionGuide onClose={() => setPermissionGuide(false)} />}
+      {permissionGuide && (
+        <PermissionGuide
+          onClose={() => {
+            setPermissionGuide(false);
+            const target = pendingSwitch;
+            if (!target) return;
+            setPendingSwitch(null);
+            // 「稍后再说」时还没授权，就留在列表页；已授权则接着打开切换弹框
+            api
+              .permissionsStatus()
+              .then((status) => {
+                const required = status.items.find((item) => item.id === "app_management");
+                if (!required || required.ok) setSwitchTarget(target);
+              })
+              .catch(() => undefined);
+          }}
+        />
+      )}
 
       <PushToast
         items={pushes}

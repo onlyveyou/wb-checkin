@@ -9,6 +9,27 @@
 //! 返回空清单，前端据此不弹引导。
 
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+/// 系统设置里这个面板的显示名。macOS 27 起「辅助功能」改叫「设备控制和数据访问」，
+/// 引导里的标题与路径要跟实际打开的那一页对上，否则用户照着找不到。
+fn ax_panel_name() -> &'static str {
+    static NAME: OnceLock<&'static str> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let major = std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| text.trim().split('.').next()?.parse::<u32>().ok())
+            .unwrap_or(0);
+        if major >= 27 {
+            "设备控制和数据访问"
+        } else {
+            "辅助功能"
+        }
+    })
+}
 
 /// 需要的系统权限清单与当前状态。
 pub fn status() -> Value {
@@ -31,12 +52,13 @@ pub fn status() -> Value {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let ax_panel = ax_panel_name();
         let mut items = vec![json!({
             "id": "accessibility",
-            "title": "辅助功能",
+            "title": ax_panel,
             "ok": accessibility,
             "detail": "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的召唤专家这类任务只能这样完成。",
-            "where": "系统设置 → 隐私与安全性 → 辅助功能",
+            "where": format!("系统设置 → 隐私与安全性 → {ax_panel}"),
         })];
 
         // 登录态目录不存在（客户端还没装）时没得写，也就谈不上缺授权；

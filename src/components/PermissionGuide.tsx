@@ -75,7 +75,7 @@ export default function PermissionGuide({ onClose }: Props) {
           <div className="hint">
             {allOk
               ? "两项都授权好了，可以开始使用。"
-              : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权。`}
+              : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权；如果开关已经打开但仍显示未授权，按 ⌘Q 退出本应用再打开即可。`}
           </div>
 
           {status === null ? (
