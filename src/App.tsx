@@ -31,6 +31,7 @@ import LoomyPanel from "./components/LoomyPanel";
 import CroliPanel from "./components/CroliPanel";
 import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
+import PermissionGuide from "./components/PermissionGuide";
 import { channelTab } from "./components/ErrorList";
 import { PushToast, type PushItem } from "./components/PushToast";
 import { NavIcon, ThemeIcon } from "./components/Icons";
@@ -239,6 +240,8 @@ export default function App() {
   const [creditsBusyId, setCreditsBusyId] = useState<string | null>(null);
   const [creditsLoadingAll, setCreditsLoadingAll] = useState(false);
   const [switchTarget, setSwitchTarget] = useState<Account | null>(null);
+  /** 启动授权引导：缺系统权限时弹一次（每次启动都查，权限齐了不再弹）。 */
+  const [permissionGuide, setPermissionGuide] = useState(false);
 
   // 成长中心（旅行/盲盒/任务领奖）与积分趋势
   const [growthRunning, setGrowthRunning] = useState(false);
@@ -525,6 +528,16 @@ export default function App() {
       if (axPollRef.current !== null) window.clearInterval(axPollRef.current);
       axPollRef.current = null;
     };
+  }, []);
+
+  useEffect(() => {
+    // 装好后第一次打开就查：缺权限立刻弹引导框，别等某个功能报错才让人去翻设置。
+    api
+      .permissionsStatus()
+      .then((next) => {
+        if (next.items.some((item) => !item.ok)) setPermissionGuide(true);
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -1726,6 +1739,8 @@ export default function App() {
       )}
 
       {/* 点推送卡片直接跳到报错的那一类模型所在页 */}
+      {permissionGuide && <PermissionGuide onClose={() => setPermissionGuide(false)} />}
+
       <PushToast
         items={pushes}
         onOpen={(error) => {

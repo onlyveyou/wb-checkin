@@ -283,6 +283,27 @@ export const axProbe = () =>
 
 export const axRequestTrust = () => invoke<AxStatus>("ax_request_trust");
 
+/** 启动授权引导里的一项系统权限。`ok` 为假就是要带用户去系统设置勾。 */
+export type PermissionItem = {
+  id: string;
+  title: string;
+  ok: boolean;
+  detail: string;
+  /** 该项在系统设置里的位置，直接展示给用户照着找。 */
+  where: string;
+};
+
+/** 启动授权引导的清单。Windows 的 `items` 恒为空（没有这套系统授权）。 */
+export type PermissionsStatus = {
+  platform: string;
+  items: PermissionItem[];
+};
+
+export const permissionsStatus = () => invoke<PermissionsStatus>("permissions_status");
+
+/** 打开对应权限的系统设置面板。 */
+export const permissionsOpen = (id: string) => invoke<void>("permissions_open", { id });
+
 /**
  * 体验专家任务：完整跑一遍「打开专家页 → 召唤 → 说一句话 → 等回复 → 回查进度」。
  *

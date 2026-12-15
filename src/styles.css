@@ -3219,3 +3219,53 @@ body {
   margin-top: 10px;
   min-height: 24px;
 }
+
+/* ── 启动授权引导 ───────────────────────────────────────────────────── */
+
+.perm-guide .hint {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.perm-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+.perm-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.perm-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.perm-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.perm-where {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--faint);
+}
+
+.perm-row .btn {
+  flex: none;
+}

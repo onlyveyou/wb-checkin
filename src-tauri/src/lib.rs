@@ -33,6 +33,8 @@ mod models;
 mod oauth;
 mod orcaterm;
 mod paths;
+// 启动授权引导：列出真正需要的系统权限并把人送到对应的系统设置页。
+mod permissions;
 mod profile;
 mod store;
 mod switch;
@@ -779,6 +781,18 @@ fn ax_open_settings() -> Result<(), String> {
 #[tauri::command]
 fn ax_request_trust() -> Value {
     axdrive::request_trust()
+}
+
+/// 启动授权引导：需要的系统权限清单与当前状态（Windows 为空清单）。
+#[tauri::command]
+fn permissions_status() -> Value {
+    permissions::status()
+}
+
+/// 跳到对应权限的系统设置面板。`id` 取 `permissions_status` 返回的条目 id。
+#[tauri::command]
+fn permissions_open(id: String) -> Result<(), String> {
+    permissions::open_settings(&id)
 }
 
 /// 体验专家任务：完整走一遍「打开专家页 → 召唤 → 说一句话 → 等回复 → 回查进度」。
@@ -2149,6 +2163,8 @@ pub fn run() {
             ax_probe,
             ax_open_settings,
             ax_request_trust,
+            permissions_status,
+            permissions_open,
             ax_run_expert,
             usage_cached,
             fetch_usage_all,
