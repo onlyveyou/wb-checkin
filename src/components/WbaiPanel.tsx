@@ -70,6 +70,25 @@ function formatAmount(value: number | null | undefined): string {
   });
 }
 
+/** 额度恢复倒计时：时:分:秒，小时可超过 24。 */
+function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+}
+
+/** 恢复时刻的短文案，只放进 title。 */
+function formatResetTime(ms: number): string {
+  const date = new Date(ms);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getMonth() + 1}-${date.getDate()} ${pad(date.getHours())}:${pad(
+    date.getMinutes(),
+  )}:${pad(date.getSeconds())}`;
+}
+
 /**
  * 国际版摆渡面板。
  *
@@ -103,8 +122,19 @@ export default function WbaiPanel({
   const [creditsBusy, setCreditsBusy] = useState(false);
   const [usage, setUsage] = useState<WbaiUsage | null>(null);
   const [usageBusy, setUsageBusy] = useState(false);
+  /// 额度恢复倒计时每秒重算一次；只在当前页激活时走，切走就停。
+  const [now, setNow] = useState(() => Date.now());
   const activeRef = useRef(active);
   activeRef.current = active;
+
+  useEffect(() => {
+    if (!active) {
+      return;
+    }
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
 
   const pull = useCallback(async () => {
     try {
@@ -625,6 +655,23 @@ export default function WbaiPanel({
             </div>
             {models.map((model) => {
               const info = verdictText(model.verdict);
+              // 免费额度用尽（上游 429 + resetAt）：状态列直接显示恢复倒计时。
+              const resetAt = model.verdict?.resetAt ?? null;
+              const counting = model.verdict?.ok === false && resetAt != null;
+              const left = resetAt != null ? resetAt - now : 0;
+              const stateText = counting
+                ? left > 0
+                  ? `恢复 ${formatCountdown(left)}`
+                  : "可重试"
+                : info.text;
+              const stateTone = counting ? (left > 0 ? "danger" : "warn") : info.tone;
+              const stateTitle = counting
+                ? left > 0
+                  ? `免费额度已用完，预计 ${formatResetTime(resetAt!)} 恢复${
+                      model.verdict?.error ? `（${model.verdict.error}）` : ""
+                    }`
+                  : "恢复时间已到，点下方「检测勾选」重新探测"
+                : model.verdict?.error ?? "";
               return (
                 <div className="ferry-row" key={model.id}>
                   <span className="who">
@@ -635,8 +682,8 @@ export default function WbaiPanel({
                   </span>
                   <span className="num">{model.credits}</span>
                   <span className="num">{formatContext(model.input)}</span>
-                  <span className={`state ${info.tone}`} title={model.verdict?.error ?? ""}>
-                    {info.text}
+                  <span className={`state ${stateTone}`} title={stateTitle}>
+                    {stateText}
                   </span>
                   <span className="switch-cell">
                     <button

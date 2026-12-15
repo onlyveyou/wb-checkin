@@ -537,6 +537,8 @@ export interface WbaiVerdict {
   error?: string | null;
   ms?: number;
   at?: number;
+  /** 免费额度用尽后上游给出的恢复时间（毫秒时间戳）；只有这类错误才有。 */
+  resetAt?: number | null;
 }
 
 /** 模型目录里的一项。`credits` 是后端算好的短文案：「免费」/「0.29×」/「—」。 */

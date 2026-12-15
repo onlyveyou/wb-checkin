@@ -1065,10 +1065,38 @@ fn classify_probe_error(code: Option<i64>, message: &str) -> (&'static str, Stri
     if lowered.contains("quota") || lowered.contains("credit") {
         return ("quota", "额度不足".into());
     }
+    // 免费额度/频率用尽：上游带 `resetAt`（unix 秒），到点自动恢复。
+    if code == Some(6004)
+        || lowered.contains("frequency limit")
+        || lowered.contains("usage exceeds")
+    {
+        return ("quota", "用量已用完".into());
+    }
     if lowered.contains("rate limit") || lowered.contains("too many") {
         return ("rate_limit", "被上游限流".into());
     }
     ("error", message.chars().take(200).collect())
+}
+
+/// 上游「用量超出频率限制」错误体里的 `resetAt` 统一成毫秒时间戳。
+/// 10 位是秒、13 位是毫秒；已经过去的值视为无效（恢复时间到了，不该再显示倒计时）。
+fn reset_at_ms(body: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let raw = value
+        .get("resetAt")
+        .or_else(|| value.pointer("/data/resetAt"))?;
+    let number = raw
+        .as_i64()
+        .or_else(|| raw.as_f64().map(|value| value as i64))?;
+    if number <= 0 {
+        return None;
+    }
+    let ms = if number < 10_000_000_000 {
+        number * 1000
+    } else {
+        number
+    };
+    (ms > paths::now_ms()).then_some(ms)
 }
 
 /// 单模型探活：发一个最小流式请求，读到第一个数据块就算通。
@@ -1124,10 +1152,14 @@ async fn probe_one(model: &str) -> Value {
                 .ok()
                 .and_then(|value| value.get("code").and_then(Value::as_i64));
             let (kind, message) = classify_probe_error(code, &text);
-            return json!({
+            let mut verdict = json!({
                 "ok": false, "status": kind, "error": message,
                 "ms": start.elapsed().as_millis() as i64, "at": paths::now_ms(),
             });
+            if let Some(reset) = reset_at_ms(&text) {
+                verdict["resetAt"] = json!(reset);
+            }
+            return verdict;
         }
 
         // 200 也可能是空流，必须读到第一块才算真的能出字。
@@ -1183,7 +1215,19 @@ pub async fn probe_models(scope: &str, force: bool) -> Value {
             if force {
                 return true;
             }
-            match cache.get(*id).and_then(|value| value.get("at")).and_then(Value::as_i64) {
+            let Some(value) = cache.get(*id) else {
+                return true;
+            };
+            // 冷却期已过（resetAt 到点）就当作过期，重测一次，别一直挂着旧的「用完」结论。
+            if value
+                .get("resetAt")
+                .and_then(Value::as_i64)
+                .map(|reset| reset <= now)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            match value.get("at").and_then(Value::as_i64) {
                 Some(at) => now - at > PROBE_TTL_MS,
                 None => true,
             }
@@ -2210,6 +2254,21 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
             "上游 {status} model={model}：{}",
             text.chars().take(300).collect::<String>()
         ));
+        // 免费额度用尽会带 resetAt：把结论写进探测缓存，模型行才能显示恢复倒计时。
+        if let Some(reset) = reset_at_ms(&text) {
+            let mut cache = read_probe_cache();
+            cache.insert(
+                model.clone(),
+                json!({
+                    "ok": false,
+                    "status": "quota",
+                    "error": "用量已用完",
+                    "resetAt": reset,
+                    "at": paths::now_ms(),
+                }),
+            );
+            write_probe_cache(&cache);
+        }
         // 面板/弹框要的是「哪类模型 + 一句人话」，原始 JSON 里 displayMsg.zh 才是这句。
         crate::errors::record(
             "wbai",
@@ -2819,6 +2878,30 @@ mod tests {
             "not_found"
         );
         assert_eq!(classify_probe_error(Some(0), "").0, "error");
+        // 免费额度用尽（6004）归到 quota，方便面板显示恢复倒计时
+        assert_eq!(
+            classify_probe_error(
+                Some(6004),
+                r#"{"code":6004,"msg":"usage exceeds frequency limit, your usage will reset at ...","resetAt":1796437718}"#
+            )
+            .0,
+            "quota"
+        );
+    }
+
+    #[test]
+    fn reset_at_ms_reads_seconds_and_rejects_expired() {
+        let future = (paths::now_ms() / 1000) + 3600;
+        let body = json!({ "resetAt": future }).to_string();
+        assert_eq!(reset_at_ms(&body), Some(future * 1000));
+        // 13 位毫秒也能认
+        let future_ms = paths::now_ms() + 3_600_000;
+        let body_ms = json!({ "resetAt": future_ms }).to_string();
+        assert_eq!(reset_at_ms(&body_ms), Some(future_ms));
+        // 已过期、缺失、垃圾值都当没有
+        assert_eq!(reset_at_ms(r#"{"resetAt":1000}"#), None);
+        assert_eq!(reset_at_ms(r#"{"msg":"no field"}"#), None);
+        assert_eq!(reset_at_ms("not json"), None);
     }
 
     #[test]

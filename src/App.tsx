@@ -1536,6 +1536,15 @@ export default function App() {
               </div>
             </div>
             <div className="row-actions">
+              {!isWindows && (
+                <button
+                  className="btn sm ghost"
+                  onClick={() => setPermissionGuide(true)}
+                  title="重新打开启动授权引导：查看辅助功能与 App 管理是否已授权"
+                >
+                  授权引导
+                </button>
+              )}
               <button className="btn sm" onClick={probeAx} disabled={axProbing}>
                 {axProbing ? "探测中" : "探测界面"}
               </button>

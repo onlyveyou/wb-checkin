@@ -1622,6 +1622,7 @@ body.popover-body {
 .ferry-row .state {
   text-align: right;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .ferry-row .state.ok {
