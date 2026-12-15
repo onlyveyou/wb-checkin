@@ -795,6 +795,14 @@ fn permissions_open(id: String) -> Result<(), String> {
     permissions::open_settings(&id)
 }
 
+/// 清掉旧的辅助功能授权记录并重启 App：旧 adhoc 构建留下的 TCC 条目按
+/// 旧 cdhash 绑定，系统设置里开关开着也对当前版本无效，只能删掉重勾。
+#[tauri::command]
+fn permissions_reset_accessibility(app: tauri::AppHandle) -> Result<(), String> {
+    permissions::reset_accessibility()?;
+    app.restart()
+}
+
 /// 体验专家任务：完整走一遍「打开专家页 → 召唤 → 说一句话 → 等回复 → 回查进度」。
 ///
 /// 专家 id 从任务的 `jump_url` 里取（可能是直接 deeplink，也可能是站内中转页里
@@ -2165,6 +2173,7 @@ pub fn run() {
             ax_request_trust,
             permissions_status,
             permissions_open,
+            permissions_reset_accessibility,
             ax_run_expert,
             usage_cached,
             fetch_usage_all,

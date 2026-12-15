@@ -62,9 +62,22 @@ export default function PermissionGuide({ onClose }: Props) {
     }
   }, []);
 
+  const resetAccessibility = useCallback(async () => {
+    setBusy("reset");
+    setError(null);
+    try {
+      // 成功后后端会直接重启应用，这里只处理失败回显
+      await api.permissionsResetAccessibility();
+    } catch (cause) {
+      setError(String(cause));
+      setBusy(null);
+    }
+  }, []);
+
   const items = status?.items ?? [];
   const missing = items.filter((item) => !item.ok);
   const allOk = items.length > 0 && missing.length === 0;
+  const canReset = missing.some((item) => item.id === "accessibility");
 
   return (
     <div className="mask">
@@ -75,7 +88,7 @@ export default function PermissionGuide({ onClose }: Props) {
           <div className="hint">
             {allOk
               ? "两项都授权好了，可以开始使用。"
-              : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权；如果开关已经打开但仍显示未授权，按 ⌘Q 退出本应用再打开即可。`}
+              : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权。如果开关已经打开但仍显示未授权：先按 ⌘Q 退出本应用再打开；还是不行就点下面「重置授权并重启」，再重新勾一次。`}
           </div>
 
           {status === null ? (
@@ -107,10 +120,34 @@ export default function PermissionGuide({ onClose }: Props) {
             ))
           )}
 
+          {status && status.platform === "macos" && (
+            <div className="perm-diag">
+              <div>
+                macOS {status.osVersion || "?"}
+                {status.appPath ? ` · ${status.appPath}` : ""}
+              </div>
+              {status.transient && (
+                <div className="note danger">
+                  当前是从磁盘映像或临时位置运行的。请先把 WB-Checkin 拖进「应用程序」再授权，否则系统登记的位置对不上。
+                </div>
+              )}
+            </div>
+          )}
+
           {error && <div className="note danger">{error}</div>}
         </div>
 
         <div className="modal-foot">
+          {canReset && (
+            <button
+              className="btn ghost sm"
+              onClick={resetAccessibility}
+              disabled={busy !== null}
+              title="删除系统里旧的授权记录并重启本应用，之后重新在系统设置里勾选一次"
+            >
+              {busy === "reset" ? "重置中" : "重置授权并重启"}
+            </button>
+          )}
           {allOk ? (
             <button className="btn primary" onClick={onClose} disabled={busy !== null}>
               开始使用

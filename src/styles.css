@@ -3270,3 +3270,16 @@ body {
 .perm-row .btn {
   flex: none;
 }
+
+.perm-diag {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--faint);
+  word-break: break-all;
+}
+
+.perm-diag .note.danger {
+  margin-top: 4px;
+  word-break: normal;
+}

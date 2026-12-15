@@ -297,12 +297,22 @@ export type PermissionItem = {
 export type PermissionsStatus = {
   platform: string;
   items: PermissionItem[];
+  /** macOS 版本号，用于引导框底部诊断行。 */
+  osVersion?: string;
+  /** 当前运行的 App 路径（判断是否从 dmg / 临时位置运行）。 */
+  appPath?: string;
+  /** 从磁盘映像或 App Translocation 临时目录运行：授权前应先拖进「应用程序」。 */
+  transient?: boolean;
 };
 
 export const permissionsStatus = () => invoke<PermissionsStatus>("permissions_status");
 
 /** 打开对应权限的系统设置面板。 */
 export const permissionsOpen = (id: string) => invoke<void>("permissions_open", { id });
+
+/** 清掉系统里旧的辅助功能授权记录并重启 App（旧 adhoc 版本残留的无效记录）。 */
+export const permissionsResetAccessibility = () =>
+  invoke<void>("permissions_reset_accessibility");
 
 /**
  * 体验专家任务：完整跑一遍「打开专家页 → 召唤 → 说一句话 → 等回复 → 回查进度」。
