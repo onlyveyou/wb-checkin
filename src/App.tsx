@@ -18,6 +18,7 @@ import type {
   SwitchPreflight,
   SysMetrics,
   UsageSummary,
+  WorkbuddyQuota,
 } from "./types";
 import AccountRow from "./components/AccountRow";
 import AddAccountDialog from "./components/AddAccountDialog";
@@ -259,6 +260,9 @@ export default function App() {
   const [autoTask, setAutoTask] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
+  /** 国内版免费模型的撞限反推上限 + 今日已用条数。 */
+  const [wbQuota, setWbQuota] = useState<WorkbuddyQuota | null>(null);
+  const [wbQuotaLoading, setWbQuotaLoading] = useState(false);
   const [profileSaving, setProfileSaving] = useState(false);
   /**
    * 谁在登录、谁在付费。用「只换额度」切过之后登录身份不变、付费账号变成另一个，
@@ -441,6 +445,22 @@ export default function App() {
     }
   }, []);
 
+  /**
+   * 国内版免费模型上限：后端返回配置里的免费模型、今日已用条数与撞限反推样本。
+   * 今日条数走一次官方用量接口，定时轮询不调它，只在首屏、聚焦、手动刷新与
+   * 日志里发现新 429 时拉取。
+   */
+  const refreshWorkbuddyQuota = useCallback(async (silent = false) => {
+    if (!silent) setWbQuotaLoading(true);
+    try {
+      setWbQuota(await api.workbuddyQuota());
+    } catch (error) {
+      if (!silent) setBanner({ kind: "danger", text: `免费模型上限查询失败：${String(error)}` });
+    } finally {
+      if (!silent) setWbQuotaLoading(false);
+    }
+  }, []);
+
   /** 成长中心：旅行领奖/盲盒/任务领取，三个动作由后端串起来跑。 */
   const runGrowth = async () => {
     setGrowthRunning(true);
@@ -561,7 +581,8 @@ export default function App() {
       .catch((error) => setBanner({ kind: "danger", text: String(error) }));
     refreshUsage().catch(() => undefined);
     loadPending().catch(() => undefined);
-  }, [refresh, loadCreditsAll, refreshUsage]);
+    refreshWorkbuddyQuota(true).catch(() => undefined);
+  }, [refresh, loadCreditsAll, refreshUsage, loadPending, refreshWorkbuddyQuota]);
 
   useEffect(() => {
     const subscriptions = [
@@ -591,7 +612,10 @@ export default function App() {
     let disposed = false;
     getCurrentWindow()
       .onFocusChanged(({ payload: focused }) => {
-        if (focused) loadPending(true).catch(() => undefined);
+        if (focused) {
+          loadPending(true).catch(() => undefined);
+          refreshWorkbuddyQuota(true).catch(() => undefined);
+        }
       })
       .then((stop) => {
         if (disposed) stop();
@@ -602,7 +626,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [loadPending]);
+  }, [loadPending, refreshWorkbuddyQuota]);
 
   const today = todayLocal();
 
@@ -965,6 +989,17 @@ export default function App() {
         /* 同上 */
       }
       if (alive) setNavEnabled(next);
+      // 国内版客户端日志里出现新的 429（免费模型撞限）时，刷新一次上限面板 ——
+      // 扫描本身只读新增字节，没撞限时几乎零成本；只有命中才多打一次用量接口。
+      try {
+        const scan = await api.workbuddyQuotaScan();
+        if (scan.hits > 0) {
+          const quota = await api.workbuddyQuota();
+          if (alive) setWbQuota(quota);
+        }
+      } catch {
+        /* 扫不到日志不影响其它状态 */
+      }
     };
     void tick();
     const timer = window.setInterval(() => void tick(), 15000);
@@ -1327,6 +1362,95 @@ export default function App() {
             ))
           )}
         </div>
+
+        {accounts.length > 0 && (
+          <>
+            <div className="section-head">
+              <h2>免费模型上限</h2>
+              <div className="head-tools">
+                {wbQuota?.account && (
+                  <span
+                    className="head-meta"
+                    title="撞限样本来自客户端当前登录的国内账号"
+                  >
+                    {wbQuota.account}
+                  </span>
+                )}
+                <button
+                  className="btn sm"
+                  onClick={() => void refreshWorkbuddyQuota()}
+                  disabled={wbQuotaLoading}
+                  title="重新读取撞限反推结果与今天各免费模型的已用条数"
+                >
+                  {wbQuotaLoading && <span className="spin" />}
+                  {wbQuotaLoading ? "刷新中" : "刷新"}
+                </button>
+              </div>
+            </div>
+            <div className="panel settings">
+              {wbQuota?.models?.length ? (
+                wbQuota.models.map((model) => (
+                  <div className="row" key={model.id}>
+                    <div>
+                      <div className="row-label">
+                        {model.name}
+                        <span className="ferry-tag quiet" style={{ marginLeft: 8 }}>
+                          {model.id}
+                        </span>
+                      </div>
+                      <div className="row-hint">
+                        今日已用 {model.usedToday ?? "—"} 条
+                        {model.observed?.limit != null
+                          ? ` · 撞限反推上限约 ${model.observed.limit} 条（样本 ${
+                              model.observed.samples
+                            } 次，${model.observed.consistent ? "一致" : "不一致，可能不按条数计"}）`
+                          : model.observed?.samples
+                            ? ` · 已有 ${model.observed.samples} 次撞限样本，还没定出稳定上限`
+                            : " · 还没撞过限：客户端撞限（6004 / HTTP 429）时才回查当天条数反推上限"}
+                      </div>
+                    </div>
+                    <div className="row-actions">
+                      {model.observed?.limit != null ? (
+                        <span
+                          className="ferry-tag quiet"
+                          title={`撞限反推：撞限时当天已用 ${model.observed.limit} 条（样本 ${
+                            model.observed.samples
+                          } 次，${model.observed.consistent ? "一致" : "不一致，可能不按条数计"}）`}
+                        >
+                          上限约 {model.observed.limit} 条
+                        </span>
+                      ) : (
+                        <span className="ferry-tag quiet" title="还没撞过限，暂无上限样本">
+                          上限未知
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="row">
+                  <div className="row-hint">
+                    {wbQuota === null
+                      ? "正在读取免费模型上限…"
+                      : wbQuota.ok === false
+                        ? wbQuota.message ?? "读取不到国内账号信息"
+                        : "产品配置里没有找到限流降级行"}
+                  </div>
+                </div>
+              )}
+              <div className="row">
+                <div className="row-hint">
+                  上限不是官方公布的数值：WorkBuddy 客户端撞到限流（6004 / HTTP 429，提示「您的使用量已超出频率限制」）时，
+                  本程序会回查该账号当天这个模型的请求条数，把撞限那一刻的已用条数记为样本；多次样本一致才可信。
+                  今日已用条数取自官方逐请求用量明细，按请求条数算、不按积分。
+                  {wbQuota?.usageError
+                    ? `（今日已用条数读取失败：${wbQuota.usageError}）`
+                    : ""}
+                </div>
+              </div>
+            </div>
+          </>
+        )}
 
         {pendingAccounts.length > 0 && (
           <>

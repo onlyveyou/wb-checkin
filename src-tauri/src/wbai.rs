@@ -2803,7 +2803,7 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
                     });
                     let hit_model = model.clone();
                     tokio::spawn(async move {
-                        crate::quota::observe("wbai", &account, &hit_model, reset).await;
+                        crate::quota::observe("wbai", &account, &hit_model, Some(reset)).await;
                     });
                 }
                 let more = auto_route && failure.retryable && index + 1 < total;

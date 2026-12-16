@@ -1021,6 +1021,192 @@ async fn fetch_usage_all() -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// 国内版免费模型上限（撞限反推）
+//
+// 国内免费模型（如 Hy4 flash 免费档）每日有按条数的上限，官方不公布数值。
+// 客户端撞限时（6004 / HTTP 429）日志会留下 `SseMonitor qua.end` 记录，带
+// 模型名；这时回查该账号当天这个模型的请求条数，把「撞限时已用条数」记为
+// 样本。多次样本一致才可信，逻辑与 wbai 的 `quota` 共用一份存储。
+// ---------------------------------------------------------------------------
+
+/// 客户端当前登录的国内账号；认不出登录态时退回第一个账号。
+fn domestic_active_account() -> Option<Value> {
+    let accounts = store::load_accounts();
+    if accounts.is_empty() {
+        return None;
+    }
+    let who = switch::identity();
+    if let Some(uid) = who.get("loginUid").and_then(Value::as_str) {
+        if let Some(found) = accounts
+            .iter()
+            .find(|account| store::get_str(account, "uid").as_deref() == Some(uid))
+        {
+            return Some(found.clone());
+        }
+    }
+    Some(accounts[0].clone())
+}
+
+fn find_json_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
+            }
+            map.values().find_map(|child| find_json_key(child, key))
+        }
+        Value::Array(items) => items.iter().find_map(|child| find_json_key(child, key)),
+        _ => None,
+    }
+}
+
+/// 国内版产品配置里的限流降级行：`ModelRateLimitCap.lines[]` 的 `freeId` 与
+/// 展示名。配置缓存在 `~/.workbuddy/cache/acc-product-config-v3-*.json`（取最新
+/// 一份）；读不到时退回已知的 Hy4 flash 免费档，面板不至于空着。
+fn domestic_rate_limit_models() -> Vec<(String, String)> {
+    let fallback = vec![("hy4flash-free".to_string(), "Hy4 flash".to_string())];
+    let cache = paths::home_dir().join(".workbuddy").join("cache");
+    let Ok(entries) = std::fs::read_dir(&cache) else {
+        return fallback;
+    };
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("acc-product-config-v3-")
+            || !name.ends_with(".json")
+            || name.contains("-tpl-")
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if newest
+            .as_ref()
+            .map(|(best, _)| modified > *best)
+            .unwrap_or(true)
+        {
+            newest = Some((modified, entry.path()));
+        }
+    }
+    let Some((_, path)) = newest else {
+        return fallback;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return fallback;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return fallback;
+    };
+    let Some(lines) = find_json_key(&value, "ModelRateLimitCap")
+        .and_then(|cap| cap.get("lines"))
+        .and_then(Value::as_array)
+    else {
+        return fallback;
+    };
+    let mut models: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let Some(free_id) = line.get("freeId").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if free_id.is_empty() || models.iter().any(|(id, _)| id == free_id) {
+            continue;
+        }
+        let name = line
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(free_id)
+            .to_string();
+        models.push((free_id.to_string(), name));
+    }
+    if models.is_empty() {
+        fallback
+    } else {
+        models
+    }
+}
+
+/// 增量扫一次国内版客户端日志里的撞限（只读新增字节，不联网除非发现新 429）。
+/// 前端定时调用；返回本次命中的模型数，> 0 时值得刷新一次额度展示。
+#[tauri::command]
+async fn workbuddy_quota_scan() -> Value {
+    let Some(mut account) = domestic_active_account() else {
+        return json!({ "hits": 0 });
+    };
+    let label = display_name(&account);
+    if let Some(object) = account.as_object_mut() {
+        object.insert("label".to_string(), json!(label));
+    }
+    let hits = quota::scan_workbuddy_client_logs(&account).await;
+    json!({ "hits": hits })
+}
+
+/// 国内版免费模型上限面板：配置里的免费模型 + 撞限反推样本 + 今日已用条数。
+#[tauri::command]
+async fn workbuddy_quota() -> Value {
+    let Some(account) = domestic_active_account() else {
+        return json!({ "ok": false, "message": "还没有国内账号", "models": [] });
+    };
+    let (counts, usage_error) = match credits::today_model_counts(&account).await {
+        Ok(counts) => (Some(counts), Value::Null),
+        Err(error) => (None, json!(error)),
+    };
+
+    let sum_used = |counts: &Option<std::collections::BTreeMap<String, i64>>, id: &str| -> Option<i64> {
+        counts.as_ref().map(|counts| {
+            counts
+                .iter()
+                .filter(|(model, _)| credits::same_model(model, id))
+                .map(|(_, count)| *count)
+                .sum()
+        })
+    };
+
+    let mut models: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (id, name) in domestic_rate_limit_models() {
+        models.push(json!({
+            "id": id,
+            "name": name,
+            "usedToday": sum_used(&counts, &id),
+            "observed": quota::observed("workbuddy", &id),
+        }));
+        seen.insert(id);
+    }
+    // 配置之外的模型也可能撞限（例如换了模型但产品配置缓存还没更新），有样本就列出
+    for entry in quota::observed_all("workbuddy") {
+        let Some(id) = entry.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        if seen.contains(id) {
+            continue;
+        }
+        let id = id.to_string();
+        let mut observed = entry;
+        if let Some(object) = observed.as_object_mut() {
+            object.remove("model");
+        }
+        models.push(json!({
+            "name": id.clone(),
+            "usedToday": sum_used(&counts, &id),
+            "observed": observed,
+            "id": id,
+        }));
+        seen.insert(id);
+    }
+
+    json!({
+        "ok": true,
+        "account": display_name(&account),
+        "models": models,
+        "usageError": usage_error,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 本地 AI 监控（可选功能）
 //
 // 只读本机的推理后端与日志，不修改任何东西。功能默认关闭；关闭时后端不做
@@ -2217,6 +2403,8 @@ pub fn run() {
             ax_run_expert,
             usage_cached,
             fetch_usage_all,
+            workbuddy_quota,
+            workbuddy_quota_scan,
             local_ai_status,
             local_ai_detect,
             local_ai_tail,

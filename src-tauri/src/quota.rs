@@ -132,7 +132,10 @@ pub fn record_sample_at(
 
 /// 撞限信号到了：回查该账号当天 0 点到撞限时刻这个模型的请求条数，记为样本。
 /// 查询失败就静默放弃 —— 反推是旁路信息，不能影响请求本身的返回。
-pub async fn observe(source: &'static str, account: &Value, model: &str, reset_at: i64) {
+///
+/// `reset_at` 可以为空：国际版 6004 错误文本里有精确重置时刻，国内版客户端日志
+/// 只有 HTTP 429 + 模型名，拿不到重置时刻，就靠「当天已用条数」与时间窗去重。
+pub async fn observe(source: &'static str, account: &Value, model: &str, reset_at: Option<i64>) {
     let now = chrono::Local::now();
     let start = now.format("%Y-%m-%d 00:00:00").to_string();
     let end = now.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -149,9 +152,21 @@ pub async fn observe(source: &'static str, account: &Value, model: &str, reset_a
             &label,
             used as i64,
             paths::now_ms(),
-            Some(reset_at),
+            reset_at,
         );
     }
+}
+
+fn summary_of(entry: &Value) -> Value {
+    let samples = entry.get("samples").and_then(Value::as_array);
+    let last = samples.and_then(|list| list.last());
+    json!({
+        "limit": entry.get("limit").cloned().unwrap_or(Value::Null),
+        "consistent": entry.get("consistent").cloned().unwrap_or(json!(false)),
+        "samples": samples.map(Vec::len).unwrap_or(0),
+        "at": last.and_then(|s| s.get("at")).cloned().unwrap_or(Value::Null),
+        "resetAt": last.and_then(|s| s.get("resetAt")).cloned().unwrap_or(Value::Null),
+    })
 }
 
 /// 给面板用的一行汇总。没样本时为 None。
@@ -160,15 +175,29 @@ pub fn observed(source: &str, model: &str) -> Option<Value> {
     let entry = doc
         .get("models")
         .and_then(|models| models.get(key_of(source, model)))?;
-    let samples = entry.get("samples").and_then(Value::as_array);
-    let last = samples.and_then(|list| list.last());
-    Some(json!({
-        "limit": entry.get("limit").cloned().unwrap_or(Value::Null),
-        "consistent": entry.get("consistent").cloned().unwrap_or(json!(false)),
-        "samples": samples.map(Vec::len).unwrap_or(0),
-        "at": last.and_then(|s| s.get("at")).cloned().unwrap_or(Value::Null),
-        "resetAt": last.and_then(|s| s.get("resetAt")).cloned().unwrap_or(Value::Null),
-    }))
+    Some(summary_of(entry))
+}
+
+/// 某个来源下的全部观察结果（每个条目多带一个 `model` 字段）。
+/// 国内版面板用它在配置里的免费模型之外补上出现过的撞限模型。
+pub fn observed_all(source: &str) -> Vec<Value> {
+    let doc = read_at(&file());
+    let Some(models) = doc.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let prefix = format!("{source}:");
+    let mut entries: Vec<Value> = Vec::new();
+    for (key, entry) in models {
+        let Some(model) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let mut summary = summary_of(entry);
+        if let Some(object) = summary.as_object_mut() {
+            object.insert("model".to_string(), json!(model));
+        }
+        entries.push(summary);
+    }
+    entries
 }
 
 // ---------------------------------------------------------------------------
@@ -256,15 +285,19 @@ fn client_log_files() -> Vec<PathBuf> {
 }
 
 /// 读新增字节，返回解析出的撞限列表（同步部分，不联网）。
-fn collect_new_client_hits() -> Vec<(String, i64)> {
+fn collect_new_hits<T>(
+    offsets: &Mutex<Option<HashMap<PathBuf, u64>>>,
+    files: Vec<PathBuf>,
+    parse: fn(&str) -> Vec<T>,
+) -> Vec<T> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut hits = Vec::new();
-    let mut guard = LOG_OFFSETS
+    let mut guard = offsets
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    for path in client_log_files() {
+    for path in files {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -290,10 +323,14 @@ fn collect_new_client_hits() -> Vec<(String, i64)> {
         };
         buffer.truncate(read);
         let text = String::from_utf8_lossy(&buffer);
-        hits.extend(parse_client_hits(&text));
+        hits.extend(parse(&text));
         map.insert(path, (start + read as u64).max(base_offset));
     }
     hits
+}
+
+fn collect_new_client_hits() -> Vec<(String, i64)> {
+    collect_new_hits(&LOG_OFFSETS, client_log_files(), parse_client_hits)
 }
 
 /// 直连 WorkBuddy AI 客户端的撞限：扫日志里的新 429，按模型补样本。
@@ -301,8 +338,94 @@ fn collect_new_client_hits() -> Vec<(String, i64)> {
 pub async fn scan_wbai_client_logs(account: &Value) {
     let hits = collect_new_client_hits();
     for (model, reset) in hits {
-        observe("wbai", account, &model, reset).await;
+        observe("wbai", account, &model, Some(reset)).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 国内版 WorkBuddy 客户端日志里的撞限
+//
+// 客户端每次模型请求结束都会写一行 `[SseMonitor#<tag>] qua.end: {...}`，
+// JSON 里同时有 `model` 与 `http_end_status_code`。国内免费模型撞限（6004）
+// 在 HTTP 上就是 429，错误处理路径同样会走到 reportEnd 写这一行，所以从
+// `"http_end_status_code":"429"` 能拿到模型名。国内日志里没有 6004 的详情
+// 文本（重置时刻只在渲染层的错误里），所以 resetAt 拿不到，留空。
+// ---------------------------------------------------------------------------
+
+static WORKBUDDY_LOG_OFFSETS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+fn workbuddy_log_files() -> Vec<PathBuf> {
+    let dir = paths::home_dir()
+        .join(".workbuddy")
+        .join("logs")
+        .join(chrono::Local::now().format("%Y-%m-%d").to_string());
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file() && path.extension().and_then(|value| value.to_str()) == Some("log")
+        })
+        .collect()
+}
+
+/// 从一段国内客户端日志里解析撞限模型：只认带时间戳/pid 的真实日志行里的
+/// `SseMonitor.qua.end` JSON（避免把代码片段里同名字符串当成撞限）。
+/// 日期前缀限定为今天，防止增量读取回看字节时把昨天残留的 429 算到今天的条数上。
+pub fn parse_workbuddy_client_hits(text: &str) -> Vec<String> {
+    let prefix = format!("[{},", chrono::Local::now().format("%-m/%-d/%Y"));
+    parse_workbuddy_client_hits_for_day(text, &prefix)
+}
+
+pub fn parse_workbuddy_client_hits_for_day(text: &str, day_prefix: &str) -> Vec<String> {
+    let mut hits: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(day_prefix) {
+            continue;
+        }
+        if !line.contains("[pid=") || !line.contains("] [SseMonitor#") {
+            continue;
+        }
+        let Some(marker) = line.find("] qua.end: ") else {
+            continue;
+        };
+        let payload = line[marker + "] qua.end: ".len()..].trim();
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        if value.get("http_end_status_code").and_then(Value::as_str) != Some("429") {
+            continue;
+        }
+        let Some(model) = value.get("model").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if model.is_empty() || hits.iter().any(|seen| seen == model) {
+            continue;
+        }
+        hits.push(model.to_string());
+    }
+    hits
+}
+
+fn collect_new_workbuddy_hits() -> Vec<String> {
+    collect_new_hits(
+        &WORKBUDDY_LOG_OFFSETS,
+        workbuddy_log_files(),
+        parse_workbuddy_client_hits,
+    )
+}
+
+/// 国内版客户端撞限：增量扫当天日志的新 429，按模型回查当天条数补样本。
+/// 返回本次真正确认到撞限的模型数（前端据此决定要不要刷新展示）。
+pub async fn scan_workbuddy_client_logs(account: &Value) -> usize {
+    let hits = collect_new_workbuddy_hits();
+    let count = hits.len();
+    for model in hits {
+        observe("workbuddy", account, &model, None).await;
+    }
+    count
 }
 
 #[cfg(test)]
@@ -395,5 +518,54 @@ mod tests {
                     [x] qua.end: {\"model\":\"m\",\"http_end_status_code\":\"429\"}\n\
                     429 usage exceeds frequency limit, reset at bad-time\n";
         assert!(parse_client_hits(text).is_empty());
+    }
+
+    #[test]
+    fn workbuddy_client_log_parser_matches_429_qua_end_line() {
+        let text = r#"[12/16/2026, 1:49:18 PM.269] [Info] [pid=1125] [SseMonitor#01a27d5e] qua.end: {"conversation_id":"c1","conversation_request_id":"r1","prompt_request_id":"p1","trace_id":"t1","message_id":"m1","model":"hy4flash-free","agent_name":"cli","scene":"craft","request_type":"chat","report_version":"1","report_source":"agent-cli","http_begin_status_code":"429","http_end_status_code":"429","model_error":"","model_error_code":"","finish_flag":"modelError","finish_reason":"","total_cost_ms":"120","sse_connect_cost_ms":"40","ttft_ms":"0"}
+[12/16/2026, 1:49:19 PM.000] [Info] [pid=1125] [SseMonitor#01a27d5f] qua.end: {"conversation_id":"c2","model":"deepseek-v4.1-flash","agent_name":"cli","http_begin_status_code":"200","http_end_status_code":"200","model_error":"","model_error_code":"","finish_flag":"done"}
+[12/16/2026, 1:49:20 PM.100] [Info] [pid=1125] [SseMonitor#01a27d60] qua.end: {"conversation_id":"c3","model":"hy4flash-free","agent_name":"cli","http_begin_status_code":"429","http_end_status_code":"429","finish_flag":"modelError"}
+// 代码片段里出现同名字符串不算真实撞限
+[x] [SseMonitor] qua.end: {"model":"hy4flash","http_end_status_code":"429"}
+// 昨天的日志行不算今天
+[12/15/2026, 11:59:59 PM.000] [Info] [pid=1125] [SseMonitor#01a27d5a] qua.end: {"conversation_id":"c0","model":"hy4flash-free","agent_name":"cli","http_begin_status_code":"429","http_end_status_code":"429","finish_flag":"modelError"}
+"#;
+        assert_eq!(
+            parse_workbuddy_client_hits_for_day(text, "[12/16/2026,"),
+            vec!["hy4flash-free".to_string()]
+        );
+    }
+
+    #[test]
+    fn workbuddy_client_log_parser_requires_real_log_shape() {
+        let day = "[12/16/2026,";
+        assert!(parse_workbuddy_client_hits_for_day(
+            "[12/16/2026, 1:00:00 PM.000] [Info] [pid=1] unrelated line with \"http_end_status_code\":\"429\"\n",
+            day
+        )
+        .is_empty());
+        assert!(parse_workbuddy_client_hits_for_day(
+            "[12/16/2026, 1:00:00 PM.000] [Info] [pid=1] [SseMonitor#tag] qua.end: not-json\n",
+            day
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn summary_of_reads_limit_and_reset_from_entry() {
+        let entry = json!({
+            "limit": 40,
+            "consistent": true,
+            "samples": [
+                { "used": 38, "at": 1000, "resetAt": null, "account": "a" },
+                { "used": 40, "at": 2000, "resetAt": null, "account": "a" }
+            ]
+        });
+        let summary = summary_of(&entry);
+        assert_eq!(summary["limit"], json!(40));
+        assert_eq!(summary["consistent"], json!(true));
+        assert_eq!(summary["samples"], json!(2));
+        assert_eq!(summary["at"], json!(2000));
+        assert_eq!(summary["resetAt"], Value::Null);
     }
 }

@@ -294,6 +294,25 @@ export interface UsageSummary {
   cached?: boolean;
 }
 
+/** 国内版免费模型（限流降级行里的 freeId）：今日已用条数 + 撞限反推上限。 */
+export interface WorkbuddyFreeModel {
+  id: string;
+  name: string;
+  /** 今天该模型的请求条数；用量接口失败时为 null。 */
+  usedToday: number | null;
+  observed?: WbaiObservedQuota | null;
+}
+
+export interface WorkbuddyQuota {
+  ok: boolean;
+  message?: string | null;
+  /** 样本来自客户端当前登录的国内账号。 */
+  account?: string | null;
+  models: WorkbuddyFreeModel[];
+  /** 今日条数查询失败的原因（不影响上限样本展示）。 */
+  usageError?: string | null;
+}
+
 // ---------------------------------------------------------------------------
 // 本地 AI 监控
 // ---------------------------------------------------------------------------

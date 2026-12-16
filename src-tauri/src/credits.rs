@@ -418,6 +418,17 @@ pub async fn fetch_usage(account: &Value) -> Value {
     })
 }
 
+/// 同一模型的两种写法：客户端请求 id 与用量明细里的 `model` 可能只差连字符
+/// （国内免费模型请求 id 是 `hy4flash-free`，明细里记作 `hy4-flash-free`）。
+/// 去掉 `-` 后比较，避免因为这种差异数出 0 条。
+pub fn same_model(left: &str, right: &str) -> bool {
+    left == right || strip_hyphens(left) == strip_hyphens(right)
+}
+
+fn strip_hyphens(value: &str) -> String {
+    value.chars().filter(|ch| *ch != '-').collect()
+}
+
 /// 撞限反推用：某账号在 `[start, end]` 窗口内、某个模型（上游裸 id）的请求条数。
 /// 统计口径与 `fetch_usage` 的条数一致（同一 requestId 去重）。
 pub async fn count_model_requests(
@@ -441,10 +452,17 @@ pub async fn count_model_requests(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    Ok(count_rows_for_model(&rows, model))
+}
+
+fn count_rows_for_model(rows: &[Value], model: &str) -> usize {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut count = 0usize;
-    for row in &rows {
-        if row.get("model").and_then(Value::as_str) != Some(model) {
+    for row in rows {
+        let Some(name) = row.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        if !same_model(name, model) {
             continue;
         }
         if let Some(key) = row
@@ -458,7 +476,52 @@ pub async fn count_model_requests(
         }
         count += 1;
     }
-    Ok(count)
+    count
+}
+
+/// 今天各模型（用量明细里的名字）的请求条数，按 requestId 去重。
+/// 国内免费模型上限面板用它显示「今日已用」进度。
+pub async fn today_model_counts(
+    account: &Value,
+) -> Result<std::collections::BTreeMap<String, i64>, String> {
+    let today = chrono::Local::now().date_naive();
+    let body = json!({
+        "startTime": format!("{today} 00:00:00"),
+        "endTime": format!("{today} 23:59:59"),
+        "pageNum": 1,
+        "pageSize": USAGE_PAGE_SIZE,
+    });
+    let response = api::post_json(account, USAGE_PATH, body, &usage_headers(account)).await;
+    if !api::success(&response) {
+        return Err(api::describe(&response));
+    }
+    let rows = response
+        .pointer("/data/data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for row in &rows {
+        let Some(name) = row.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(key) = row
+            .get("requestId")
+            .or_else(|| row.get("request_id"))
+            .and_then(Value::as_str)
+        {
+            if !seen.insert(key.to_string()) {
+                continue;
+            }
+        }
+        *counts.entry(name.to_string()).or_insert(0) += 1;
+    }
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -567,5 +630,29 @@ mod tests {
             .map(|(_, value)| value.clone())
             .expect("应有 Origin");
         assert_eq!(origin, api::DEFAULT_BASE);
+    }
+
+    #[test]
+    fn same_model_bridges_hyphen_variants() {
+        // 国内免费模型：客户端请求 id `hy4flash-free`，明细里是 `hy4-flash-free`
+        assert!(same_model("hy4flash-free", "hy4-flash-free"));
+        assert!(same_model("hy4-flash-free", "hy4flash-free"));
+        assert!(same_model("deepseek-v4.1-flash", "deepseek-v4.1-flash"));
+        assert!(!same_model("hy4flash-free", "hy4flash"));
+        assert!(!same_model("deepseek-v4.1-flash", "deepseek-v4-pro"));
+    }
+
+    #[test]
+    fn count_rows_for_model_uses_aliases_and_dedupes() {
+        let rows = vec![
+            json!({ "requestId": "a", "model": "hy4-flash-free", "credit": 0 }),
+            json!({ "requestId": "b", "model": "hy4-flash-free", "credit": 0 }),
+            // 同 requestId 跨页重复只算一次
+            json!({ "requestId": "b", "model": "hy4-flash-free", "credit": 0 }),
+            json!({ "requestId": "c", "model": "deepseek-v4.1-flash", "credit": 12.0 }),
+        ];
+        assert_eq!(count_rows_for_model(&rows, "hy4flash-free"), 2);
+        assert_eq!(count_rows_for_model(&rows, "deepseek-v4.1-flash"), 1);
+        assert_eq!(count_rows_for_model(&rows, "hy4flash"), 0);
     }
 }

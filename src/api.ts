@@ -63,6 +63,7 @@ import type {
   WbaiModels,
   WbaiProbeResult,
   WbaiStatus,
+  WorkbuddyQuota,
 } from "./types";
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
@@ -201,6 +202,13 @@ export const openLink = (url: string) => invoke<void>("open_link", { url });
 export const usageCached = () => invoke<UsageSummary>("usage_cached");
 
 export const fetchUsageAll = () => invoke<UsageSummary>("fetch_usage_all");
+
+// 国内版免费模型上限：撞限反推（只读本地日志样本 + 今日条数）。
+
+export const workbuddyQuota = () => invoke<WorkbuddyQuota>("workbuddy_quota");
+
+export const workbuddyQuotaScan = () =>
+  invoke<{ hits: number }>("workbuddy_quota_scan");
 
 // 本地 AI 监控：只读本机推理后端与日志，不改任何东西。功能默认关闭。
 
