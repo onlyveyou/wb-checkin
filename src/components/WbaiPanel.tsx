@@ -316,10 +316,16 @@ export default function WbaiPanel({
       if (result.skipped) {
         setNotice(result.message ?? "没有可签到的账号");
       } else {
-        const detail = (result.items ?? [])
-          .map((item) => `${item.label ?? "账号"}：${item.message ?? "—"}`)
-          .join("；");
-        setNotice(`签到 ${result.succeeded}/${result.total}${detail ? ` · ${detail}` : ""}`);
+        const items = result.items ?? [];
+        const already = items.filter((item) => item.result === "already").length;
+        if (items.length > 0 && already === items.length) {
+          setNotice("今日都已签到，不重复签到");
+        } else {
+          const detail = items
+            .map((item) => `${item.label ?? "账号"}：${item.message ?? "—"}`)
+            .join("；");
+          setNotice(`签到 ${result.succeeded}/${result.total}${detail ? ` · ${detail}` : ""}`);
+        }
       }
       await Promise.all([pull(), loadUsage()]);
     } catch (error) {
@@ -363,6 +369,8 @@ export default function WbaiPanel({
   const maxCount = Math.max(...recentDays.map((day) => day.count), 1);
   const creditSum = (usage?.days ?? []).reduce((sum, day) => sum + day.credit, 0);
   const creditsReady = creditRows.some((row) => row.ok);
+  const pendingAccounts = accounts.filter((item) => !item.checkedToday);
+  const allCheckedIn = accounts.length > 0 && pendingAccounts.length === 0;
   const creditOf = (id: string): WbaiCreditRow | null =>
     creditRows.find((row) => row.id === id) ?? null;
   const creditLabel = (id: string): string => {
@@ -461,11 +469,21 @@ export default function WbaiPanel({
           <button
             className="btn"
             onClick={checkin}
-            disabled={busy !== null || accounts.length === 0}
-            title="给所有 workbuddyAI 账号签到（每日自动也会签）"
+            disabled={busy !== null || accounts.length === 0 || allCheckedIn}
+            title={
+              allCheckedIn
+                ? "今日全部账号已签到，不能重复签到"
+                : "给还没签到的 workbuddyAI 账号签到（每日自动也会签）"
+            }
           >
             {busy === "checkin" && <span className="spin" />}
-            {busy === "checkin" ? "签到中" : "今日签到"}
+            {busy === "checkin"
+              ? "签到中"
+              : allCheckedIn
+                ? "今日已签"
+                : pendingAccounts.length > 0 && pendingAccounts.length < accounts.length
+                  ? `今日签到 ${pendingAccounts.length}`
+                  : "今日签到"}
           </button>
         </div>
       </div>
@@ -494,6 +512,20 @@ export default function WbaiPanel({
                 {item.account ?? "未知账号"}
                 {item.current && <span className="pill ok acct-badge">使用中</span>}
                 {item.expired && <span className="pill danger acct-badge">已过期</span>}
+                {item.checkedToday ? (
+                  <span className="pill ok acct-badge" title="今日已签到，不会重复签到">
+                    今日已签
+                  </span>
+                ) : item.checkinFailedToday ? (
+                  <span
+                    className="pill danger acct-badge"
+                    title={item.lastCheckinMessage ?? "今日签到失败，可重试"}
+                  >
+                    签到失败
+                  </span>
+                ) : (
+                  <span className="pill warn acct-badge">待签到</span>
+                )}
               </div>
               <div className="row-hint">
                 {item.expired

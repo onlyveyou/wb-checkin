@@ -195,8 +195,19 @@ export default function AccountRow({
             {creditsLabel}
           </button>
 
-          <button className="btn sm" onClick={onCheckin} disabled={disabled || busy}>
-            {busy ? "签到中" : "签到"}
+          <button
+            className="btn sm"
+            onClick={onCheckin}
+            disabled={disabled || busy || doneToday}
+            title={
+              doneToday
+                ? "今日已签到，不能重复签到"
+                : failedToday
+                  ? "今日签到失败，点击重试"
+                  : "给这个账号签到"
+            }
+          >
+            {busy ? "签到中" : doneToday ? "已签到" : "签到"}
           </button>
           <button className="btn sm" onClick={onSwitch} disabled={disabled || switching}>
             {switching ? "切换中" : "切换"}

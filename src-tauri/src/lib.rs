@@ -94,6 +94,24 @@ async fn perform(account: Value) -> Value {
     let id = store::get_str(&account, "id").unwrap_or_default();
     let label = display_name(&account);
 
+    // 今天已经签过（成功或已签）的账号不再发签到请求：避免重复提交，也让重复点击
+    // 「全部签到」与当天的自动兜底都成为空操作。今天签失败过的仍允许重试。
+    let today = paths::today_local();
+    if store::get_str(&account, "last_checkin_date").as_deref() == Some(today.as_str())
+        && store::get_str(&account, "last_checkin_result")
+            .map(|result| result != "error")
+            .unwrap_or(false)
+    {
+        return json!({
+            "id": id,
+            "label": label,
+            "ok": true,
+            "result": "already",
+            "message": "今日已签到，无需重复签到",
+            "resynced": false,
+        });
+    }
+
     let mut outcome = api::checkin_account(&account).await;
     let mut resynced = false;
 

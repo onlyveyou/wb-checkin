@@ -587,6 +587,11 @@ export interface WbaiAccountEntry {
   expired: boolean;
   hasRefresh: boolean;
   savedAt?: number | null;
+  /** 今天是否已经签过（成功或已签）；已签的不会再重复签到。 */
+  checkedToday?: boolean;
+  /** 今天签到失败（可重试）。 */
+  checkinFailedToday?: boolean;
+  lastCheckinMessage?: string | null;
 }
 
 export interface WbaiAccount {

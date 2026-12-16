@@ -616,6 +616,9 @@ export default function App() {
     return { done, failed, pending: accounts.length - done - failed };
   }, [accounts, today]);
 
+  /// 所有账号今天都已签到时，「全部签到」不再可用，避免重复提交。
+  const allCheckedIn = accounts.length > 0 && stats.done === accounts.length;
+
   const runAll = async () => {
     setRunning(true);
     setBanner(null);
@@ -624,14 +627,26 @@ export default function App() {
       if (summary.skipped) {
         setBanner({ kind: "danger", text: "已有一轮自动签到在进行中，请稍候再试。" });
       } else {
-        setBanner(
-          summary.failed === 0
-            ? { kind: "ok", text: `${summary.total} 个账号处理完成，全部成功。` }
-            : {
-                kind: "danger",
-                text: `${summary.total} 个账号：成功 ${summary.succeeded} 个，失败 ${summary.failed} 个。`,
-              },
-        );
+        const items = summary.items ?? [];
+        const already = items.filter((item) => item.result === "already").length;
+        if (items.length > 0 && already === items.length) {
+          setBanner({ kind: "ok", text: "今日都已签到，不重复签到。" });
+        } else {
+          setBanner(
+            summary.failed === 0
+              ? {
+                  kind: "ok",
+                  text:
+                    already > 0
+                      ? `${summary.total} 个账号处理完成：${already} 个今日已签到已跳过，其余签到成功。`
+                      : `${summary.total} 个账号处理完成，全部成功。`,
+                }
+              : {
+                  kind: "danger",
+                  text: `${summary.total} 个账号：成功 ${summary.succeeded} 个，失败 ${summary.failed} 个。`,
+                },
+          );
+        }
       }
     } catch (error) {
       setBanner({ kind: "danger", text: String(error) });
@@ -1263,13 +1278,20 @@ export default function App() {
               {creditsLoadingAll && <span className="spin" />}
               {creditsLoadingAll ? "查询中" : "刷新积分"}
             </button>
-            <button className="btn primary" onClick={runAll} disabled={running || accounts.length === 0}>
+            <button
+              className="btn primary"
+              onClick={runAll}
+              disabled={running || accounts.length === 0 || allCheckedIn}
+              title={allCheckedIn ? "今日全部账号已签到，不能重复签到" : undefined}
+            >
               {running && <span className="spin" />}
               {running
                 ? progress
                   ? `签到中 ${progress.index}/${progress.total}`
                   : "签到中"
-                : "全部签到"}
+                : allCheckedIn
+                  ? "今日已签"
+                  : "全部签到"}
             </button>
           </div>
         </div>

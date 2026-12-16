@@ -486,7 +486,7 @@ fn upsert_token(
     account: Option<&str>,
 ) -> String {
     let id = account_id_of(access, account);
-    let entry = json!({
+    let mut entry = json!({
         "id": id,
         "account": account,
         "accessToken": access,
@@ -498,7 +498,18 @@ fn upsert_token(
         .iter_mut()
         .find(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str()))
     {
-        Some(slot) => *slot = entry,
+        Some(slot) => {
+            // 重新登录同一个账号时保留当天的签到记录，否则刷新一次 token 就会把
+            // 「今日已签」抹掉，界面上又变回待签到。
+            if let Some(object) = entry.as_object_mut() {
+                for key in CHECKIN_FIELDS {
+                    if let Some(value) = slot.get(key) {
+                        object.insert((*key).to_string(), value.clone());
+                    }
+                }
+            }
+            *slot = entry;
+        }
         None => store.accounts.push(entry),
     }
     store.current = Some(id.clone());
@@ -1509,6 +1520,45 @@ pub fn account() -> Value {
     account_view(&read_store())
 }
 
+/// 签到记录写进账号条目的字段，重新登录覆盖条目时要保留。
+const CHECKIN_FIELDS: [&str; 4] = [
+    "lastCheckinDate",
+    "lastCheckinResult",
+    "lastCheckinMessage",
+    "lastCheckinAt",
+];
+
+/// 今天该账号是否已经签过（成功或已签）。失败不算，留着重试。
+fn entry_done_today(entry: &Value) -> bool {
+    entry.get("lastCheckinDate").and_then(Value::as_str) == Some(paths::today_local().as_str())
+        && entry
+            .get("lastCheckinResult")
+            .and_then(Value::as_str)
+            .map(|result| result != "error")
+            .unwrap_or(false)
+}
+
+/// 把一次签到结果写回账号条目。每次重新读一次账号库，避免覆盖同时发生的续期。
+fn record_checkin(id: &str, result: &str, message: &str) {
+    let mut store = read_store();
+    let Some(entry) = store
+        .accounts
+        .iter_mut()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    else {
+        return;
+    };
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("lastCheckinAt".into(), json!(paths::now_ms()));
+        object.insert("lastCheckinDate".into(), json!(paths::today_local()));
+        object.insert("lastCheckinResult".into(), json!(result));
+        object.insert("lastCheckinMessage".into(), json!(message));
+    }
+    if let Err(error) = write_store(&store) {
+        log_line(&format!("记录签到状态失败：{error}"));
+    }
+}
+
 /// `account` 的纯逻辑，测试可以直接塞一份内存里的账号列表。
 fn account_view(store: &Store) -> Value {
     let now = paths::now_ms() / 1000;
@@ -1528,6 +1578,11 @@ fn account_view(store: &Store) -> Value {
                 "expired": exp.map(|value| value <= now).unwrap_or(false),
                 "hasRefresh": entry.get("refreshToken").and_then(Value::as_str).is_some(),
                 "savedAt": entry.get("savedAt").cloned().unwrap_or(Value::Null),
+                "checkedToday": entry_done_today(entry),
+                "checkinFailedToday": entry.get("lastCheckinDate").and_then(Value::as_str)
+                    == Some(paths::today_local().as_str())
+                    && entry.get("lastCheckinResult").and_then(Value::as_str) == Some("error"),
+                "lastCheckinMessage": entry.get("lastCheckinMessage").cloned().unwrap_or(Value::Null),
             })
         })
         .collect();
@@ -1900,16 +1955,32 @@ pub async fn checkin_all() -> Value {
     let mut items = Vec::with_capacity(store.accounts.len());
     let mut succeeded = 0usize;
     for entry in &store.accounts {
-        let item = checkin_entry(entry).await;
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let label = entry
+            .get("account")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| id.clone());
+        // 今天已经签过的账号直接本地跳过，不再请求接口，避免重复签到。
+        let item = if entry_done_today(entry) {
+            checkin_item(&id, &label, true, "already", "今日已签到".into())
+        } else {
+            let item = checkin_entry(entry).await;
+            let result = item.get("result").and_then(Value::as_str).unwrap_or("error");
+            let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+            record_checkin(&id, result, message);
+            item
+        };
         if item.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             succeeded += 1;
         }
-        let label = item
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("未知账号");
         let message = item.get("message").and_then(Value::as_str).unwrap_or("");
-        log_line(&format!("签到 {label}：{message}"));
+        if item.get("result").and_then(Value::as_str) != Some("already")
+            || !entry_done_today(entry)
+        {
+            log_line(&format!("签到 {label}：{message}"));
+        }
         items.push(item);
     }
     let total = items.len();
@@ -3446,5 +3517,57 @@ mod tests {
         assert_eq!(store.accounts.len(), 1);
         assert_eq!(store.current.as_deref(), Some("u2"), "删掉当前账号后要落到剩下那条");
         assert!(!drop_account(&mut store, "not-there"), "删不存在的 id 返回 false");
+    }
+
+    #[test]
+    fn today_checkin_state_is_detected_and_surfaced() {
+        let today = paths::today_local();
+        let done = json!({
+            "id": "u1",
+            "lastCheckinDate": today,
+            "lastCheckinResult": "ok",
+        });
+        assert!(entry_done_today(&done), "今天签成功过就不该再签");
+
+        let already = json!({
+            "id": "u1",
+            "lastCheckinDate": today,
+            "lastCheckinResult": "already",
+        });
+        assert!(entry_done_today(&already), "服务端说已签到也算今日已签");
+
+        let failed = json!({
+            "id": "u1",
+            "lastCheckinDate": today,
+            "lastCheckinResult": "error",
+        });
+        assert!(!entry_done_today(&failed), "今天失败过的仍允许重试");
+
+        let yesterday = json!({
+            "id": "u1",
+            "lastCheckinDate": "2000-01-01",
+            "lastCheckinResult": "ok",
+        });
+        assert!(!entry_done_today(&yesterday), "昨天的记录不算今天已签");
+        assert!(!entry_done_today(&json!({})), "没有记录就是待签到");
+
+        let store = Store {
+            current: Some("u1".into()),
+            accounts: vec![
+                {
+                    let mut entry = account_entry("u1", "a", "tok-a");
+                    entry["lastCheckinDate"] = json!(today);
+                    entry["lastCheckinResult"] = json!("ok");
+                    entry
+                },
+                account_entry("u2", "b", "tok-b"),
+            ],
+        };
+        let view = account_view(&store);
+        let accounts = view["accounts"].as_array().unwrap();
+        assert_eq!(accounts[0]["checkedToday"], true);
+        assert_eq!(accounts[0]["checkinFailedToday"], false);
+        assert_eq!(accounts[1]["checkedToday"], false);
+        assert_eq!(accounts[1]["checkinFailedToday"], false);
     }
 }
