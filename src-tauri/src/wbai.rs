@@ -2413,6 +2413,17 @@ pub fn shutdown() {
 pub async fn status() -> Value {
     let token = read_token();
     let is_running = running();
+    // 直连 WorkBuddy AI 客户端撞限时，客户端日志里的 429 同样触发反推 —— 用当前
+    // 账号去查明细。增量扫描，首次见到某个日志文件从末尾开始，不回放历史。
+    let scan_account = {
+        let store = read_store();
+        current_entry(&store).map(credit_account)
+    };
+    if let Some(account) = scan_account {
+        tokio::spawn(async move {
+            crate::quota::scan_wbai_client_logs(&account).await;
+        });
+    }
     let mut base = json!({
         "running": is_running,
         "port": PORT,
@@ -2781,6 +2792,20 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
                 break;
             }
             Err(failure) => {
+                // 撞限反推：6004 + resetAt 是「这个号在这个模型上到上限了」的信号，
+                // 当场回查当天该模型已用的条数，记为额度样本（旁路异步，不阻塞请求）。
+                if let Some(reset) = reset_at_ms(&failure.text) {
+                    let account = json!({
+                        "id": candidate.id.clone(),
+                        "label": candidate_label(candidate),
+                        "access_token": candidate.access.clone(),
+                        "domain": "www.workbuddy.ai",
+                    });
+                    let hit_model = model.clone();
+                    tokio::spawn(async move {
+                        crate::quota::observe("wbai", &account, &hit_model, reset).await;
+                    });
+                }
                 let more = auto_route && failure.retryable && index + 1 < total;
                 if auto_route && failure.retryable {
                     log_line(&format!(
@@ -2946,6 +2971,8 @@ pub fn models_view() -> Value {
                 "reasoning": model.reasoning,
                 "selected": chosen.contains(model.id.as_str()),
                 "verdict": probes.get(&model.id).cloned().unwrap_or(Value::Null),
+                // 撞限反推出来的额度上限（没撞过限就是 null）
+                "observed": crate::quota::observed("wbai", &model.id),
             })
         })
         .collect();

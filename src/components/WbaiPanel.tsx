@@ -760,6 +760,16 @@ export default function WbaiPanel({
                     {model.free && <span className="ferry-tag">免费</span>}
                     {!model.tools && <span className="ferry-tag quiet">无工具</span>}
                     {model.images && <span className="ferry-tag quiet">图片</span>}
+                    {model.observed?.limit != null && (
+                      <span
+                        className="ferry-tag quiet"
+                        title={`撞限反推：撞限时当天已用 ${model.observed.limit} 条（样本 ${
+                          model.observed.samples
+                        } 次，${model.observed.consistent ? "一致" : "不一致，可能不按条数计"}）`}
+                      >
+                        上限约 {model.observed.limit} 条
+                      </span>
+                    )}
                   </span>
                   <span className="num">{model.credits}</span>
                   <span className="num">{formatContext(model.input)}</span>
@@ -811,6 +821,12 @@ export default function WbaiPanel({
       <div className="path" style={{ marginTop: 8 }}>
         检测会真的调用一次模型（约 16 token）：免费模型不花积分，付费模型只花很少。
         结论缓存 10 分钟，「检测全部」会忽略缓存重测。
+      </div>
+
+      <div className="path" style={{ marginTop: 4 }}>
+        撞限反推：官方不公布额度数值。撞到上限（6004 / resetAt）时，会当场回查该账号当天这个模型
+        已用的条数，把「撞限时已用条数」记为样本；多次样本一致才在模型行显示「上限约 N 条」，
+        不一致会提示可能不按条数计。
       </div>
 
       {selected > 0 && catalog && catalog.ready === 0 && (

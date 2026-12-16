@@ -36,6 +36,7 @@ mod paths;
 // 启动授权引导：列出真正需要的系统权限并把人送到对应的系统设置页。
 mod permissions;
 mod profile;
+mod quota;
 mod store;
 mod switch;
 mod sysmon;

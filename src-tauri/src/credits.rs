@@ -418,6 +418,49 @@ pub async fn fetch_usage(account: &Value) -> Value {
     })
 }
 
+/// 撞限反推用：某账号在 `[start, end]` 窗口内、某个模型（上游裸 id）的请求条数。
+/// 统计口径与 `fetch_usage` 的条数一致（同一 requestId 去重）。
+pub async fn count_model_requests(
+    account: &Value,
+    model: &str,
+    start: &str,
+    end: &str,
+) -> Result<usize, String> {
+    let body = json!({
+        "startTime": start,
+        "endTime": end,
+        "pageNum": 1,
+        "pageSize": USAGE_PAGE_SIZE,
+    });
+    let response = api::post_json(account, USAGE_PATH, body, &usage_headers(account)).await;
+    if !api::success(&response) {
+        return Err(api::describe(&response));
+    }
+    let rows = response
+        .pointer("/data/data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for row in &rows {
+        if row.get("model").and_then(Value::as_str) != Some(model) {
+            continue;
+        }
+        if let Some(key) = row
+            .get("requestId")
+            .or_else(|| row.get("request_id"))
+            .and_then(Value::as_str)
+        {
+            if !seen.insert(key.to_string()) {
+                continue;
+            }
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

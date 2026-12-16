@@ -556,6 +556,17 @@ export interface WbaiModel {
   reasoning: boolean;
   selected: boolean;
   verdict?: WbaiVerdict | null;
+  /** 撞限反推出来的额度上限（按条数）；没撞过限时为 null。 */
+  observed?: WbaiObservedQuota | null;
+}
+
+/** 撞限那一刻当天该模型的已用条数（上限样本），多次一致才可信。 */
+export interface WbaiObservedQuota {
+  limit: number | null;
+  consistent: boolean;
+  samples: number;
+  at: number | null;
+  resetAt?: number | null;
 }
 
 export interface WbaiModels {

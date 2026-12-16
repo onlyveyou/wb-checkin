@@ -7,6 +7,21 @@
 
 ## [未发布]
 
+## [1.7.0] - 2026-12-16
+
+### 新增
+
+- 撞限反推免费模型额度：撞到上限（6004 / `resetAt`）的那一刻回查该账号当天该模型的逐请求条数，把「撞限时已用条数」记为上限样本，写入 `quota-observed.json`；多个样本一致才在模型行显示「上限约 N 条」，不一致标注「可能不按条数计」
+- 两个撞限来源都会触发反推：wbai 转发（发请求时收到 6004）与客户端日志（`~/.workbuddy-ai/logs` 当天日志里新增的 `http_end_status_code:429` + `usage exceeds frequency limit ... reset at`，增量读取不回放历史）
+- 模型行新增撞限反推标签，悬停可看样本次数与是否一致
+
+### 变更
+
+- `credits` 新增按模型统计窗口内请求条数的查询（`count_model_requests`，与 30 天用量的条数口径一致、按 requestId 去重）
+- `wbai_models` 每个模型多返回 `observed` 字段（`limit / consistent / samples / at / resetAt`）
+
+### 修复
+
 ## [1.6.0] - 2026-12-16
 
 ### 新增
