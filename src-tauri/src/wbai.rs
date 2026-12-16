@@ -330,7 +330,6 @@ fn conversation_fingerprint(payload: &Value) -> String {
 
 struct Token {
     access: String,
-    refresh: Option<String>,
     account: Option<String>,
 }
 
@@ -447,10 +446,6 @@ fn entry_token(entry: &Value) -> Option<Token> {
     }
     Some(Token {
         access,
-        refresh: entry
-            .get("refreshToken")
-            .and_then(Value::as_str)
-            .map(str::to_string),
         account: entry
             .get("account")
             .and_then(Value::as_str)
@@ -510,25 +505,6 @@ fn upsert_token(
     id
 }
 
-/// 续期：只改当前账号的令牌，不碰 `current`、也不重排列表。
-fn update_current_token(access: &str, refresh: Option<&str>) -> Result<(), String> {
-    let mut store = read_store();
-    let current = store.current.clone();
-    let Some(slot) = store
-        .accounts
-        .iter_mut()
-        .find(|item| item.get("id").and_then(Value::as_str) == current.as_deref())
-    else {
-        return Err("当前账号已不在登录列表里，请重新登录".into());
-    };
-    slot["accessToken"] = json!(access);
-    if refresh.is_some() {
-        slot["refreshToken"] = json!(refresh);
-    }
-    slot["savedAt"] = json!(paths::now_ms());
-    write_store(&store)
-}
-
 /// 把 JWT 里能公开读的字段解出来（只用于显示账号，不验签）。
 fn claims_of(jwt: &str) -> Value {
     use base64::Engine;
@@ -558,11 +534,47 @@ fn account_of(jwt: &str) -> Option<String> {
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn refresh_token() -> Result<String, String> {
-    let _guard = REFRESH_LOCK.lock().await;
-    let Some(token) = read_token() else {
+    let store = read_store();
+    let Some(token) = token_of(&store) else {
         return Err("还没有登录".into());
     };
-    let Some(rt) = token.refresh else {
+    let Some(id) = current_entry(&store)
+        .and_then(|entry| entry.get("id"))
+        .and_then(Value::as_str)
+    else {
+        return Err("还没有登录".into());
+    };
+    refresh_entry(id, &token.access).await
+}
+
+/// 按账号 id 刷新令牌，并把新凭据写回该条目。
+///
+/// 签到要覆盖**所有**账号，所以按 id 定位条目，而不是只认 `current`。
+/// `stale_access` 是调用方手上的旧 accessToken：进锁后若发现条目里的令牌已被
+/// 别的链路换过，直接采用新值，避免拿同一个 refreshToken 再轮换一次。
+async fn refresh_entry(id: &str, stale_access: &str) -> Result<String, String> {
+    let _guard = REFRESH_LOCK.lock().await;
+    let mut store = read_store();
+    let Some(index) = store
+        .accounts
+        .iter()
+        .position(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    else {
+        return Err("账号已不在登录列表里，请重新登录".into());
+    };
+    let current = store.accounts[index]
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !current.is_empty() && current != stale_access {
+        return Ok(current);
+    }
+    let Some(rt) = store.accounts[index]
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
         return Err("没有 refreshToken，请重新登录".into());
     };
 
@@ -595,7 +607,11 @@ async fn refresh_token() -> Result<String, String> {
         .get("refreshToken")
         .and_then(Value::as_str)
         .map(str::to_string);
-    update_current_token(&access, new_refresh.as_deref().or(Some(rt.as_str())))?;
+    store.accounts[index]["accessToken"] = json!(&access);
+    store.accounts[index]["refreshToken"] =
+        json!(new_refresh.as_deref().unwrap_or(rt.as_str()));
+    store.accounts[index]["savedAt"] = json!(paths::now_ms());
+    write_store(&store)?;
     log_line("token 已刷新");
     Ok(access)
 }
@@ -1461,6 +1477,12 @@ async fn fetch_login_token(state: &str) -> Result<Fetched, String> {
     let account = account_of(&access);
     save_token(&access, refresh.as_deref(), account.as_deref())?;
     log_line(&format!("登录成功：{}", account.clone().unwrap_or_else(|| "未知账号".into())));
+    // 自动签到开启时，新登录的账号当天就补一次签到，不用等下一次启动或兜底时刻。
+    if crate::paths::load_config().auto_enabled {
+        tauri::async_runtime::spawn(async {
+            let _ = checkin_all().await;
+        });
+    }
     Ok(Fetched::Token(access, refresh, account))
 }
 
@@ -1663,6 +1685,247 @@ fn count_sum(days: &[Value], take: usize) -> i64 {
         .iter()
         .filter_map(|day| day.get("count").and_then(Value::as_i64))
         .sum()
+}
+
+// ---------------------------------------------------------------------------
+// 每日签到
+//
+// workbuddyAI 的签到与国内版共用同一套计费接口（`/v2/billing/meter/*`），
+// 差别只在域名和请求头。实测要点：
+// - 状态在 `data.today_checked_in`（snake_case，客户端会转成驼峰显示）；
+// - 正常签到返回 `data.credit` / `data.streak_days` 等；
+// - 重复签到返回 HTTP 400 + code 10001「今天已签到，请明天再来」。
+// ---------------------------------------------------------------------------
+
+const CHECKIN_STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
+const CHECKIN_CLAIM_PATH: &str = "/v2/billing/meter/daily-checkin";
+
+fn checkin_message(value: &Value) -> String {
+    value
+        .get("msg")
+        .or_else(|| value.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 鉴权失效（需要续期后重试）的判定。只看明确信号，网络错误不算。
+fn checkin_auth_failure(http: u16, value: &Value) -> bool {
+    if http == 401 || http == 403 {
+        return true;
+    }
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code == 401 || code == 12153 {
+        return true;
+    }
+    let message = checkin_message(value).to_lowercase();
+    [
+        "unauthorized",
+        "invalid_token",
+        "invalid token",
+        "token expired",
+        "token has expired",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn checkin_already(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    message.contains("已签到") || lower.contains("already") || lower.contains("repeat")
+}
+
+fn checkin_done(value: &Value) -> bool {
+    value
+        .pointer("/data/today_checked_in")
+        .or_else(|| value.pointer("/data/todayCheckedIn"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// 签到请求的统一出口：返回 HTTP 状态和 JSON（非 JSON 响应体折成 message）。
+async fn checkin_post(path: &str, token: &str, uid: &str) -> (u16, Value) {
+    let mut headers = meta_headers(None);
+    let pairs = [
+        ("Authorization", format!("Bearer {token}")),
+        ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
+        ("X-User-Id", uid.to_string()),
+        ("X-Domain", "www.workbuddy.ai".to_string()),
+    ];
+    for (name, value) in pairs {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    match meta_client()
+        .post(format!("{API}{path}"))
+        .headers(headers)
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            (
+                status,
+                serde_json::from_str(&text).unwrap_or_else(|_| {
+                    json!({ "message": text.chars().take(200).collect::<String>() })
+                }),
+            )
+        }
+        Err(error) => (0, json!({ "message": format!("网络错误：{error}") })),
+    }
+}
+
+fn checkin_item(id: &str, label: &str, ok: bool, result: &str, message: String) -> Value {
+    json!({ "id": id, "label": label, "ok": ok, "result": result, "message": message })
+}
+
+fn claim_message(data: &Value) -> String {
+    let credit = data.get("credit").and_then(Value::as_f64).unwrap_or(0.0);
+    let streak = data.get("streak_days").and_then(Value::as_i64).unwrap_or(0);
+    let amount = if credit.fract() == 0.0 {
+        format!("{}", credit as i64)
+    } else {
+        format!("{credit:.2}")
+    };
+    match (credit > 0.0, streak > 0) {
+        (true, true) => format!("签到成功 +{amount}（连续 {streak} 天）"),
+        (true, false) => format!("签到成功 +{amount}"),
+        _ => "签到成功".to_string(),
+    }
+}
+
+/// 给一个账号签到：先查状态，已签直接返回；未签才提交。遇到 401 续期后重试一次。
+async fn checkin_entry(entry: &Value) -> Value {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let label = entry
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.clone());
+    let mut token = entry
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if token.is_empty() {
+        return checkin_item(&id, &label, false, "error", "没有 accessToken，请重新登录".into());
+    }
+    let uid = claims_of(&token)
+        .get("sub")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| id.clone());
+
+    let mut refreshed = false;
+    loop {
+        let (http, status) = checkin_post(CHECKIN_STATUS_PATH, &token, &uid).await;
+        if http == 200 && status.get("code").and_then(Value::as_i64) == Some(0) {
+            if checkin_done(&status) {
+                return checkin_item(&id, &label, true, "already", "今日已签到".into());
+            }
+            let (claim_http, claim) = checkin_post(CHECKIN_CLAIM_PATH, &token, &uid).await;
+            if claim_http == 200 && claim.get("code").and_then(Value::as_i64) == Some(0) {
+                let data = claim.get("data").cloned().unwrap_or_else(|| json!({}));
+                return checkin_item(&id, &label, true, "ok", claim_message(&data));
+            }
+            let message = checkin_message(&claim);
+            if checkin_already(&message) {
+                return checkin_item(&id, &label, true, "already", "今日已签到".into());
+            }
+            if !refreshed && checkin_auth_failure(claim_http, &claim) {
+                refreshed = true;
+                match refresh_entry(&id, &token).await {
+                    Ok(next) => {
+                        token = next;
+                        continue;
+                    }
+                    Err(error) => return checkin_item(&id, &label, false, "error", error),
+                }
+            }
+            let message = if message.is_empty() {
+                format!("签到失败（HTTP {claim_http}）")
+            } else {
+                message
+            };
+            return checkin_item(&id, &label, false, "error", message);
+        }
+
+        if !refreshed && checkin_auth_failure(http, &status) {
+            refreshed = true;
+            match refresh_entry(&id, &token).await {
+                Ok(next) => {
+                    token = next;
+                    continue;
+                }
+                Err(error) => return checkin_item(&id, &label, false, "error", error),
+            }
+        }
+        let message = checkin_message(&status);
+        let message = if message.is_empty() {
+            format!("查询签到状态失败（HTTP {http}）")
+        } else {
+            message
+        };
+        return checkin_item(&id, &label, false, "error", message);
+    }
+}
+
+/// 给所有已登录的 workbuddyAI 账号签到。同一时刻只跑一轮，并发调用直接跳过。
+pub async fn checkin_all() -> Value {
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = match RUNNING.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return json!({
+                "ok": true, "skipped": true, "total": 0, "succeeded": 0, "failed": 0,
+                "items": [], "message": "签到正在进行中",
+            });
+        }
+    };
+    let store = read_store();
+    if store.accounts.is_empty() {
+        return json!({
+            "ok": true, "skipped": true, "total": 0, "succeeded": 0, "failed": 0,
+            "items": [], "message": "还没有登录账号",
+        });
+    }
+    let mut items = Vec::with_capacity(store.accounts.len());
+    let mut succeeded = 0usize;
+    for entry in &store.accounts {
+        let item = checkin_entry(entry).await;
+        if item.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            succeeded += 1;
+        }
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("未知账号");
+        let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+        log_line(&format!("签到 {label}：{message}"));
+        items.push(item);
+    }
+    let total = items.len();
+    json!({
+        "ok": true,
+        "total": total,
+        "succeeded": succeeded,
+        "failed": total.saturating_sub(succeeded),
+        "items": items,
+        "finishedAt": paths::now_ms(),
+    })
+}
+
+/// 是否有已登录账号（自动签到调度用，不联网）。
+pub fn has_accounts() -> bool {
+    !read_store().accounts.is_empty()
 }
 
 /// 切换当前账号。切换只影响之后的请求，正在跑的流式回答不打断。
@@ -3139,6 +3402,35 @@ mod tests {
         };
         assert_eq!(token_of(&store).map(|t| t.access).as_deref(), Some("tok-a"));
         assert_eq!(account_view(&store)["account"], "a");
+    }
+
+    #[test]
+    fn checkin_status_and_repeat_are_parsed() {
+        let done = json!({ "code": 0, "data": { "today_checked_in": true } });
+        let pending = json!({ "code": 0, "data": { "today_checked_in": false } });
+        assert!(checkin_done(&done));
+        assert!(!checkin_done(&pending));
+        assert!(checkin_done(&json!({ "data": { "todayCheckedIn": true } })));
+
+        assert!(checkin_already("今天已签到，请明天再来"));
+        assert!(checkin_already("Already checked in today"));
+        assert!(!checkin_already("today checked in ok"));
+
+        let repeat = json!({ "code": 10001, "msg": "今天已签到，请明天再来" });
+        assert!(!checkin_auth_failure(400, &repeat));
+        assert!(checkin_auth_failure(401, &json!({})));
+        assert!(checkin_auth_failure(200, &json!({ "code": 401, "msg": "unauthorized" })));
+        assert!(!checkin_auth_failure(0, &json!({ "message": "网络错误：timeout" })));
+    }
+
+    #[test]
+    fn claim_message_formats_credit_and_streak() {
+        assert_eq!(
+            claim_message(&json!({ "credit": 25, "streak_days": 3 })),
+            "签到成功 +25（连续 3 天）"
+        );
+        assert_eq!(claim_message(&json!({ "credit": 0 })), "签到成功");
+        assert_eq!(claim_message(&json!({})), "签到成功");
     }
 
     #[test]

@@ -222,10 +222,19 @@ async fn run_cycle(app: Option<tauri::AppHandle>, with_growth: bool) -> Value {
 }
 
 /// 条件满足时跑一轮；开关关闭或没有账号时直接跳过。
+///
+/// 国际版（workbuddyAI）账号也在这轮里一起签：与国内账号共用自动签到总开关和
+/// 兜底时刻，任一集合为空都不影响另一个。
 async fn run_scheduled(app: &tauri::AppHandle) {
     let config = paths::load_config();
-    if config.auto_enabled && !store::load_accounts().is_empty() {
+    if !config.auto_enabled {
+        return;
+    }
+    if !store::load_accounts().is_empty() {
         let _ = run_cycle(Some(app.clone()), config.auto_growth).await;
+    }
+    if wbai::has_accounts() {
+        let _ = wbai::checkin_all().await;
     }
 }
 
@@ -1515,6 +1524,12 @@ async fn wbai_usage() -> Value {
     wbai::usage().await
 }
 
+/// 立即给全部 workbuddyAI 账号签到。自动签到走同一套逻辑。
+#[tauri::command]
+async fn wbai_checkin() -> Value {
+    wbai::checkin_all().await
+}
+
 #[tauri::command]
 async fn wbai_start() -> Result<Value, String> {
     wbai::start().await
@@ -2258,6 +2273,7 @@ pub fn run() {
             wbai_account,
             wbai_credits,
             wbai_usage,
+            wbai_checkin,
             wbai_switch_account,
             wbai_remove_account,
             wbai_start,

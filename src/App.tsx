@@ -1490,7 +1490,7 @@ export default function App() {
             <div>
               <div className="row-label">开启自动签到</div>
               <div className="row-hint">
-                App 启动时立即签到一次；此后每天在下面的兜底时刻再签一次。关闭后只能手动签到。
+                App 启动时立即签到一次；此后每天在下面的兜底时刻再签一次。国内 WorkBuddy 与 workbuddyAI 账号都适用；关闭后只能手动签到。
               </div>
             </div>
             <button

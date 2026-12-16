@@ -655,6 +655,26 @@ export interface WbaiUsage {
   finishedAt?: number | null;
 }
 
+/** 单个 workbuddyAI 账号的签到结果。 */
+export interface WbaiCheckinItem {
+  id?: string | null;
+  label?: string | null;
+  ok: boolean;
+  result?: "ok" | "already" | "error";
+  message?: string | null;
+}
+
+export interface WbaiCheckinResult {
+  ok?: boolean;
+  skipped?: boolean;
+  total: number;
+  succeeded: number;
+  failed: number;
+  items: WbaiCheckinItem[];
+  message?: string | null;
+  finishedAt?: number | null;
+}
+
 export interface WbaiImportResult {
   ok?: boolean;
   count?: number;

@@ -307,6 +307,28 @@ export default function WbaiPanel({
     setLogin(null);
   };
 
+  /** 手动签到全部账号。自动签到（启动 + 每日兜底）不需要点这里。 */
+  const checkin = async () => {
+    setBusy("checkin");
+    setNotice(null);
+    try {
+      const result = await api.wbaiCheckin();
+      if (result.skipped) {
+        setNotice(result.message ?? "没有可签到的账号");
+      } else {
+        const detail = (result.items ?? [])
+          .map((item) => `${item.label ?? "账号"}：${item.message ?? "—"}`)
+          .join("；");
+        setNotice(`签到 ${result.succeeded}/${result.total}${detail ? ` · ${detail}` : ""}`);
+      }
+      await Promise.all([pull(), loadUsage()]);
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const probe = async (scope: "all" | "selected", force: boolean) => {
     setBusy(scope === "all" ? "probe-all" : "probe");
     setNotice(null);
@@ -435,6 +457,15 @@ export default function WbaiPanel({
           >
             {usageBusy && <span className="spin" />}
             {usageBusy ? "查询中" : "刷新用量"}
+          </button>
+          <button
+            className="btn"
+            onClick={checkin}
+            disabled={busy !== null || accounts.length === 0}
+            title="给所有 workbuddyAI 账号签到（每日自动也会签）"
+          >
+            {busy === "checkin" && <span className="spin" />}
+            {busy === "checkin" ? "签到中" : "今日签到"}
           </button>
         </div>
       </div>

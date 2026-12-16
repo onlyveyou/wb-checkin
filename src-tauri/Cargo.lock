@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "wb-checkin"
-version = "1.4.7"
+version = "1.4.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",

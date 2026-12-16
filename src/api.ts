@@ -57,6 +57,7 @@ import type {
   WbaiAccount,
   WbaiCredits,
   WbaiUsage,
+  WbaiCheckinResult,
   WbaiImportResult,
   WbaiLoginPoll,
   WbaiModels,
@@ -354,6 +355,9 @@ export const wbaiCredits = () => invoke<WbaiCredits>("wbai_credits");
 
 /** 最近 30 天用量：credit 与请求条数各一份，已按日合并。 */
 export const wbaiUsage = () => invoke<WbaiUsage>("wbai_usage");
+
+/** 立即给全部 workbuddyAI 账号签到（自动签到也走同一套逻辑）。 */
+export const wbaiCheckin = () => invoke<WbaiCheckinResult>("wbai_checkin");
 
 export const wbaiStart = () => invoke<WbaiStatus>("wbai_start");
 
