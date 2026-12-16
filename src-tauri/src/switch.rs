@@ -1506,6 +1506,83 @@ mod tests {
     }
 
     #[test]
+    fn credits_only_switch_writes_migrated_auth_file_and_keeps_login_identity() {
+        use base64::Engine as _;
+
+        let tmp = std::env::temp_dir().join(format!("wb-switch-credits-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".workbuddy/auth")).unwrap();
+        std::fs::create_dir_all(tmp.join(".wb-checkin")).unwrap();
+        std::fs::create_dir_all(tmp.join("Library/Application Support/CodeBuddyExtension/Data/Public/auth")).unwrap();
+
+        // 5.13+ 的登录态在新位置；旧位置留一份过期副本，验证不会被写到旧文件
+        let new_path = tmp.join(".workbuddy/auth/workbuddy-desktop.info");
+        let old_path = tmp
+            .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
+        let existing = json!({
+            "account": { "uid": "login-uid", "nickname": "登录身份" },
+            "accounts": [{ "uid": "login-uid", "nickname": "登录身份" }],
+            "allAccounts": [{ "uid": "login-uid", "nickname": "登录身份" }],
+            "auth": {
+                "accessToken": { "$wbEncrypted": 1, "envelope": "abc" },
+                "refreshToken": { "$wbEncrypted": 1, "envelope": "def" },
+                "tokenType": "Bearer",
+                "domain": "www.workbuddy.cn",
+                "scope": "openid profile offline_access email",
+                "expiresAt": 1i64,
+                "expiresIn": 0i64,
+                "refreshExpiresAt": 2i64,
+                "refreshExpiresIn": 0i64,
+                "lastRefreshTime": 3i64
+            }
+        });
+        std::fs::write(&new_path, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+        std::fs::write(&old_path, serde_json::to_string(&existing).unwrap()).unwrap();
+        let old_before = std::fs::read(&old_path).unwrap();
+
+        let exp = now_ms() / 1000 + 8 * 24 * 3600;
+        let payload = serde_json::to_vec(&json!({ "sub": "target-uid", "exp": exp })).unwrap();
+        let token = format!(
+            "x.{}.y",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+        );
+        let target = json!({
+            "id": "uid:target-uid",
+            "uid": "target-uid",
+            "nickname": "目标账号",
+            "access_token": token,
+            "refresh_token": "plain-refresh",
+            "token_type": "Bearer",
+            "expiresAt": 10i64,
+            "refreshExpiresAt": 20i64,
+        });
+
+        // 旧版全局单线程测试：临时接管 HOME，结束后恢复
+        let previous_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", &tmp);
+        let result = write_auth_file_credits_only(&target);
+        let marked = read_json(&credits_target_path());
+        match previous_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let returned = result.expect("只换额度写入应成功");
+        assert_eq!(returned, new_path, "必须写 5.13+ 的新登录态位置");
+        assert_eq!(std::fs::read(&old_path).unwrap(), old_before, "旧位置文件不能被改");
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&new_path).unwrap()).unwrap();
+        assert_eq!(written.pointer("/auth/accessToken").and_then(Value::as_str), Some(token.as_str()));
+        assert_eq!(written.pointer("/auth/refreshToken").and_then(Value::as_str), Some("plain-refresh"));
+        assert_eq!(written.pointer("/account/uid").and_then(Value::as_str), Some("login-uid"));
+        assert_eq!(written.get("accounts").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(written.get("allAccounts").and_then(Value::as_array).map(Vec::len), Some(1));
+        assert_eq!(written.pointer("/auth/domain").and_then(Value::as_str), Some("www.workbuddy.cn"));
+        let target_uid = marked.as_ref().and_then(|m| m.get("uid")).and_then(Value::as_str);
+        assert_eq!(target_uid, Some("target-uid"), "应记录当前付费账号旁注");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn token_owner_rejects_malformed_input() {
         assert_eq!(token_owner(""), None);
         assert_eq!(token_owner("not-a-jwt"), None);
