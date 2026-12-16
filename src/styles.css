@@ -3267,6 +3267,24 @@ body {
   color: var(--faint);
 }
 
+.perm-steps {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.perm-partial {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
 .perm-row .btn {
   flex: none;
 }

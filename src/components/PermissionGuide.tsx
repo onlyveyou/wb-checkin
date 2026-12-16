@@ -78,6 +78,7 @@ export default function PermissionGuide({ onClose }: Props) {
   const missing = items.filter((item) => !item.ok);
   const allOk = items.length > 0 && missing.length === 0;
   const canReset = missing.some((item) => item.id === "accessibility");
+  const hasSteps = items.some((item) => (item.steps?.length ?? 0) > 0);
 
   return (
     <div className="mask">
@@ -88,7 +89,9 @@ export default function PermissionGuide({ onClose }: Props) {
           <div className="hint">
             {allOk
               ? "两项都授权好了，可以开始使用。"
-              : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权。如果开关已经打开但仍显示未授权：先按 ⌘Q 退出本应用再打开；还是不行就点下面「重置授权并重启」，再重新勾一次。`}
+              : hasSteps
+                ? `还差 ${missing.length} 项。照下面的步骤在系统设置里完成，切回本窗口后状态会自动刷新。`
+                : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权。如果开关已经打开但仍显示未授权：先按 ⌘Q 退出本应用再打开；还是不行就点下面「重置授权并重启」，再重新勾一次。`}
           </div>
 
           {status === null ? (
@@ -108,6 +111,18 @@ export default function PermissionGuide({ onClose }: Props) {
                   </div>
                   <div className="perm-desc">{item.detail}</div>
                   {!item.ok && <div className="perm-where">{item.where}</div>}
+                  {!item.ok && item.steps && item.steps.length > 0 && (
+                    <ol className="perm-steps">
+                      {item.steps.map((step, index) => (
+                        <li key={index}>{step}</li>
+                      ))}
+                    </ol>
+                  )}
+                  {!item.ok && item.partialAccess && (
+                    <div className="perm-partial">
+                      只选了「选取 App」还不够：读界面可以，但模拟按键会被系统丢弃。点该项右侧的 ⓘ 打开「控制整台 Mac 和所有 App」，或重新用「覆盖系统保护」授权。
+                    </div>
+                  )}
                 </div>
                 <button
                   className={`btn sm${item.ok ? " ghost" : " primary"}`}

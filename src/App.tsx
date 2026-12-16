@@ -856,7 +856,7 @@ export default function App() {
         text:
           result.windows > 0
             ? `认到 ${result.windows} 个窗口，界面树 ${result.lines} 行已写到 ${result.path}`
-            : `读不到客户端窗口（界面树 ${result.lines} 行）。通常是辅助功能授权还没生效。`,
+            : `读不到客户端窗口（界面树 ${result.lines} 行）。通常是界面控制授权还没生效，或客户端没打开。`,
       });
     } catch (error) {
       setBanner({ kind: "danger", text: String(error) });
@@ -1573,7 +1573,7 @@ export default function App() {
                     : isWindows
                       ? "没读到客户端窗口，可能还缩在托盘里，点开它再试"
                       : ax.trusted
-                        ? "已勾选但读不到界面，重启客户端再试"
+                        ? "已授权但读不到界面，确认客户端已打开再试"
                         : "未授权"}
                 {ax?.clientPid ? `　客户端 ${ax.clientPid} 正在运行` : "　客户端未运行"}
               </div>

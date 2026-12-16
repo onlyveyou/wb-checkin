@@ -17,13 +17,18 @@ const BUNDLE_ID: &str = "com.wbcheckin.desktop";
 fn os_version() -> String {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .map(|text| text.trim().to_string())
-            .unwrap_or_default()
+        static VERSION: OnceLock<String> = OnceLock::new();
+        VERSION
+            .get_or_init(|| {
+                std::process::Command::new("/usr/bin/sw_vers")
+                    .arg("-productVersion")
+                    .output()
+                    .ok()
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default()
+            })
+            .clone()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -31,22 +36,65 @@ fn os_version() -> String {
     }
 }
 
-/// 系统设置里这个面板的显示名。macOS 27 起「辅助功能」改叫「设备控制和数据访问」，
-/// 引导里的标题与路径要跟实际打开的那一页对上，否则用户照着找不到。
-fn ax_panel_name() -> &'static str {
-    static NAME: OnceLock<&'static str> = OnceLock::new();
-    NAME.get_or_init(|| {
-        let major = os_version()
-            .split('.')
-            .next()
-            .and_then(|part| part.parse::<u32>().ok())
-            .unwrap_or(0);
-        if major >= 27 {
-            "设备控制和数据访问"
-        } else {
-            "辅助功能"
+/// 把 `27.2.1` 这类版本号解析成 `(major, minor)`，解析不出来的部分按 0 处理。
+fn version_tuple(text: &str) -> (u32, u32) {
+    let mut parts = text.split('.');
+    let major = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    (major, minor)
+}
+
+/// 系统设置里控制其他应用那一页的标题、说明与操作步骤。
+struct AxPanel {
+    title: &'static str,
+    where_: &'static str,
+    detail: &'static str,
+    steps: Vec<&'static str>,
+}
+
+/// 按 macOS 版本给出对应的授权页与引导。
+///
+/// 苹果这几年连着改这套权限的名字和授予方式：
+/// - macOS 26 及以前：「辅助功能」，列表里打勾；
+/// - macOS 27.0–27.2：「设备控制和数据访问」，还是列表里打勾；
+/// - macOS 27.3 起拆成「系统与 App 保护覆盖」与「辅助功能（仅辅助技术）」，
+///   控制其他 App 归前者，而且不再弹系统提示、也不能直接打勾，必须在设置里
+///   点「+」手动添加本应用并选择「覆盖系统保护」（其他窗口管理 / 自动化工具
+///   如 LaunchOS、LinguaX 也都在引导用户走这套流程）。
+fn ax_panel_for(major: u32, minor: u32) -> AxPanel {
+    if (major, minor) >= (27, 3) {
+        AxPanel {
+            title: "系统与 App 保护覆盖",
+            where_: "系统设置 → 隐私与安全性 → 系统与 App 保护覆盖",
+            detail: "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的「去体验」只能这样完成。本应用只操作 WorkBuddy，但模拟按键需要「覆盖系统保护」。",
+            steps: vec![
+                "点「去授权」打开系统设置；没跳到对应页就手动进「隐私与安全性 → 系统与 App 保护覆盖」。",
+                "点应用列表左下角「+」，选取「应用程序」里的 WB-Checkin.app。",
+                "在弹窗左下角点「覆盖系统保护」，按顺序逐项点「好」，最后点「允许系统与 App 保护覆盖」。",
+                "切回本窗口会自动变成已授权；没变就按 ⌘Q 退出本应用再打开一次。",
+            ],
         }
-    })
+    } else if major >= 27 {
+        AxPanel {
+            title: "设备控制和数据访问",
+            where_: "系统设置 → 隐私与安全性 → 设备控制和数据访问",
+            detail: "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的「去体验」只能这样完成。",
+            steps: vec![
+                "点「去授权」打开系统设置，在列表里打开 WB-Checkin 的开关（可能需要输入密码）。",
+                "勾完切回本应用，会自动变成已授权。",
+            ],
+        }
+    } else {
+        AxPanel {
+            title: "辅助功能",
+            where_: "系统设置 → 隐私与安全性 → 辅助功能",
+            detail: "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的「去体验」只能这样完成。",
+            steps: vec![
+                "点「去授权」打开系统设置，在列表里勾选 WB-Checkin。",
+                "勾完切回本应用，会自动变成已授权。",
+            ],
+        }
+    }
 }
 
 /// 当前运行的是哪份 App。用来诊断「授权对不上」：从 dmg 挂载卷或
@@ -88,13 +136,18 @@ pub fn status() -> Value {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let ax_panel = ax_panel_name();
+        let (major, minor) = version_tuple(&os_version());
+        let panel = ax_panel_for(major, minor);
+        let partial = ax.get("targetTrusted").and_then(Value::as_bool).unwrap_or(false)
+            && !accessibility;
         let mut items = vec![json!({
             "id": "accessibility",
-            "title": ax_panel,
+            "title": panel.title,
             "ok": accessibility,
-            "detail": "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的召唤专家这类任务只能这样完成。",
-            "where": format!("系统设置 → 隐私与安全性 → {ax_panel}"),
+            "detail": panel.detail,
+            "where": panel.where_,
+            "steps": panel.steps,
+            "partialAccess": partial,
         })];
 
         // 登录态目录不存在（客户端还没装）时没得写，也就谈不上缺授权；
@@ -106,6 +159,10 @@ pub fn status() -> Value {
                 "ok": writable,
                 "detail": "切换账号要改写 WorkBuddy 的登录态文件。",
                 "where": "系统设置 → 隐私与安全性 → App 管理",
+                "steps": [
+                    "点「去授权」打开系统设置，在「App 管理」里打开 WB-Checkin 的开关；列表里没有就点左下角「+」添加本应用。",
+                    "按提示输入密码确认，切回本应用会自动刷新。",
+                ],
             }));
         }
 
@@ -175,5 +232,37 @@ pub fn reset_accessibility() -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_tuple_parses_major_and_minor() {
+        assert_eq!(version_tuple("27.3"), (27, 3));
+        assert_eq!(version_tuple("27.2.1"), (27, 2));
+        assert_eq!(version_tuple("26"), (26, 0));
+        assert_eq!(version_tuple(""), (0, 0));
+    }
+
+    #[test]
+    fn panel_follows_macos_permission_renames() {
+        let legacy = ax_panel_for(26, 6);
+        assert_eq!(legacy.title, "辅助功能");
+        assert!(legacy.where_.contains("辅助功能"));
+
+        let dev = ax_panel_for(27, 2);
+        assert_eq!(dev.title, "设备控制和数据访问");
+
+        // 27.3 起拆分权限，控制其他 App 走「系统与 App 保护覆盖」，且必须手动 + 添加
+        for (major, minor) in [(27, 3), (27, 4), (28, 0)] {
+            let split = ax_panel_for(major, minor);
+            assert_eq!(split.title, "系统与 App 保护覆盖");
+            assert!(split.where_.contains("系统与 App 保护覆盖"));
+            assert!(split.steps.iter().any(|step| step.contains("+")));
+            assert!(split.steps.iter().any(|step| step.contains("覆盖系统保护")));
+        }
     }
 }

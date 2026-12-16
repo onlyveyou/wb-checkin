@@ -271,6 +271,12 @@ export const ferryLogs = (lines = 120) => invoke<FerryLogTail>("ferry_logs", { l
 /** 辅助功能的状态：`windows > 0` 才是真读得到界面，`trusted` 只表示系统设置里勾没勾。 */
 export type AxStatus = {
   trusted: boolean;
+  /** 是否允许控制 WorkBuddy（仅部分 App 授权时为 true，但整机覆盖为 false）。 */
+  targetTrusted?: boolean | null;
+  /** 是否开启了整机覆盖（27.3 之前的授权按整机计）。 */
+  fullOverride?: boolean | null;
+  /** all=整机覆盖 / target=仅目标 App / partial=仅允许了其他 App / none=无。 */
+  scope?: string | null;
   clientPid: number | null;
   windows: number;
   /** 平台标识：Windows 没有「辅助功能」授权这一步，界面据此隐藏授权入口。 */
@@ -292,6 +298,10 @@ export type PermissionItem = {
   detail: string;
   /** 该项在系统设置里的位置，直接展示给用户照着找。 */
   where: string;
+  /** 按 macOS 版本给出的操作步骤（例如 27.3 起要手动「+」添加应用）。 */
+  steps?: string[];
+  /** 只授权了部分 App（控制 WorkBuddy 可以，但模拟按键需要整机覆盖）。 */
+  partialAccess?: boolean;
 };
 
 /** 启动授权引导的清单。Windows 的 `items` 恒为空（没有这套系统授权）。 */

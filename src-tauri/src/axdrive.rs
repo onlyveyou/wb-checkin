@@ -38,6 +38,11 @@ struct CGSize {
     height: f64,
 }
 
+extern "C" {
+    /// 运行时找 macOS 27.3 才有的 AX 常量（27.2 及以前的 SDK 头文件里没有）。
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: libc::pid_t) -> AXUIElementRef;
@@ -504,11 +509,81 @@ fn click_element(element: AXUIElementRef) -> bool {
 // 对外命令
 // ---------------------------------------------------------------------------
 
+/// 本应用只驱动国内版 WorkBuddy；macOS 27.3 起可按目标 App 单独授权。
+const WORKBUDDY_BUNDLE_ID: &str = "com.tencent.workbuddy.mac";
+
+/// 取系统 27.3 才有的 AX 常量（`extern CFStringRef kAX...`）。旧系统符号不存在，
+/// 返回 None，调用方据此退回 `AXIsProcessTrusted()`。
+fn ax_symbol_string(name: &str) -> Option<CFStringRef> {
+    let symbol = CString::new(name).ok()?;
+    unsafe {
+        // RTLD_DEFAULT 在 macOS 上是 (void *)-2
+        let address = dlsym(-2isize as *mut c_void, symbol.as_ptr());
+        if address.is_null() {
+            return None;
+        }
+        // 符号本身存的就是 CFStringRef，解引用一次才是字符串对象
+        let value = *(address as *const CFStringRef);
+        if value.is_null() {
+            None
+        } else {
+            Some(value)
+        }
+    }
+}
+
+/// 按「目标 App」查询授权：27.3 起 `AXIsProcessTrusted()` 只要允许了任意一个
+/// App 就返回 true，不能代表本应用真的能控制 WorkBuddy。
+unsafe fn trust_query(target_key: CFStringRef, target: CFStringRef, prompt: bool) -> Option<bool> {
+    let options = trust_query_option_raw(target_key, target, prompt)?;
+    let trusted = AXIsProcessTrustedWithOptions(options);
+    CFRelease(options);
+    Some(trusted)
+}
+
+/// 是否允许控制 WorkBuddy（整机授权或只选了 WorkBuddy 都会为真）。旧系统返回 None。
+fn target_trusted() -> Option<bool> {
+    let key = ax_symbol_string("kAXTrustedCheckOptionTargetBundleIdentifier")?;
+    let target = CFStr::new(WORKBUDDY_BUNDLE_ID)?;
+    unsafe { trust_query(key, target.raw(), false) }
+}
+
+/// 是否开了「覆盖系统保护」/ 27.3 之前的整机授权。旧系统返回 None。
+///
+/// 模拟按键（⌘V、回车）在只选目标 App 的部分授权下会被系统丢弃，所以「去体验」
+/// 这类功能必须以整机覆盖为准，跟其他自动化工具（LaunchOS、LinguaX）的口径一致。
+fn full_override_enabled() -> Option<bool> {
+    let key = ax_symbol_string("kAXTrustedCheckOptionTargetBundleIdentifier")?;
+    let all = ax_symbol_string("kAXTrustedCheckTargetAllApplications")?;
+    unsafe { trust_query(key, all, false) }
+}
+
+/// 本应用是否已获得界面控制权限。27.3 起按整机覆盖判断；只选了 WorkBuddy
+/// 的部分授权不算（能读界面但模拟按键会被丢），旧系统沿用系统级判断。
+fn trusted_for_client() -> bool {
+    if let Some(full) = full_override_enabled() {
+        return full;
+    }
+    if let Some(target) = target_trusted() {
+        return target;
+    }
+    unsafe { AXIsProcessTrusted() }
+}
+
 /// 授权状态 + 客户端存活 + 是否真读得到窗口。
 ///
-/// `trusted` 只说明系统设置里勾没勾；`windows` 才是能用的证据。
+/// `trusted` 只说明系统设置里授权到位；`windows` 才是能用的证据。
 pub fn status() -> Value {
-    let trusted = unsafe { AXIsProcessTrusted() };
+    let trusted = trusted_for_client();
+    let full_override = full_override_enabled();
+    let target = target_trusted();
+    let scope = if trusted {
+        if full_override == Some(false) { "target" } else { "all" }
+    } else if target == Some(true) {
+        "partial"
+    } else {
+        "none"
+    };
     let pid = client_pid();
     let mut windows = 0usize;
     if let Some(pid) = pid {
@@ -527,6 +602,9 @@ pub fn status() -> Value {
     }
     json!({
         "trusted": trusted,
+        "targetTrusted": target,
+        "fullOverride": full_override,
+        "scope": scope,
         "clientPid": pid,
         "windows": windows,
         // 前端据此区分平台：Windows 没有「辅助功能」授权这一步，要隐藏授权入口。
@@ -540,6 +618,23 @@ pub fn status() -> Value {
 /// `AXIsProcessTrustedWithOptions` 查不到自己的 key 就会拿 NULL 去 `CFGetTypeID`，
 /// 段错误（`KERN_INVALID_ADDRESS at 0x8`）。必须传标准回调表。
 pub fn request_trust() -> Value {
+    // macOS 27.3 起控制其他 App 改走「系统与 App 保护覆盖」，系统不再弹
+    // 「打开系统设置」的旧提示，也不能一键把本应用加进列表。这里按目标 App 发起
+    // 一次请求（让本应用进入系统的「最近请求」/ 触发已登记应用的询问），并打开
+    // 对应设置页，由用户点「+」添加本应用——其他自动化 App 也是这么引导的。
+    if let Some(key) = ax_symbol_string("kAXTrustedCheckOptionTargetBundleIdentifier") {
+        if let Some(target) = CFStr::new(WORKBUDDY_BUNDLE_ID) {
+            unsafe {
+                if let Some(options) = trust_query_option_raw(key, target.raw(), true) {
+                    let _ = AXIsProcessTrustedWithOptions(options);
+                    CFRelease(options);
+                }
+            }
+        }
+        let _ = open_settings();
+        return status();
+    }
+
     unsafe {
         let prompt = build_prompt_options();
         if let Some((options, key)) = prompt {
@@ -553,6 +648,34 @@ pub fn request_trust() -> Value {
     }
     let _ = open_settings();
     status()
+}
+
+/// `trust_query` 的字典部分，返回可自行释放的 CFDictionary（供旧 path 之外复用）。
+unsafe fn trust_query_option_raw(
+    target_key: CFStringRef,
+    target: CFStringRef,
+    prompt: bool,
+) -> Option<CFDictionaryRef> {
+    let prompt_key = CFStr::new("AXTrustedCheckOptionPrompt")?;
+    let prompt_value = if prompt { kCFBooleanTrue } else { kCFBooleanFalse };
+    if prompt_value.is_null() {
+        return None;
+    }
+    let keys = [prompt_key.raw(), target_key];
+    let values = [prompt_value, target];
+    let options = CFDictionaryCreate(
+        std::ptr::null(),
+        keys.as_ptr(),
+        values.as_ptr(),
+        2,
+        &kCFTypeDictionaryKeyCallBacks as *const Opaque as *const c_void,
+        &kCFTypeDictionaryValueCallBacks as *const Opaque as *const c_void,
+    );
+    if options.is_null() {
+        None
+    } else {
+        Some(options)
+    }
 }
 
 /// 构造 `{ AXTrustedCheckOptionPrompt: true }`。返回值带上 key，方便调用方自查一次。
@@ -630,7 +753,7 @@ pub fn probe_with(full: bool) -> Result<Value, String> {
 /// 主进程只暴露原生外壳（侧边栏、弹层），web 内容在 Electron 的渲染子进程里，
 /// 要认输入框这类控件得看渲染进程的树。
 pub fn dump_pid(pid: u32, full: bool, file: &str) -> Result<Value, String> {
-    let trusted = unsafe { AXIsProcessTrusted() };
+    let trusted = trusted_for_client();
     let Some(app) = app_element(pid) else {
         return Err("拿不到该进程的辅助功能句柄".to_string());
     };
