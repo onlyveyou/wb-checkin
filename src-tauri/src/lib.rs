@@ -1593,6 +1593,12 @@ fn wbai_remove_account(account_id: String) -> Value {
     wbai::remove_account(&account_id)
 }
 
+/// 自动路由开关：当前账号额度用尽 / 被限流时，自动换下一个账号重试这次请求。
+#[tauri::command]
+fn wbai_auto_route(enabled: bool) -> Result<Value, String> {
+    wbai::set_auto_route(enabled)
+}
+
 #[tauri::command]
 fn wbai_models() -> Value {
     wbai::models_view()
@@ -2294,6 +2300,7 @@ pub fn run() {
             wbai_checkin,
             wbai_switch_account,
             wbai_remove_account,
+            wbai_auto_route,
             wbai_start,
             wbai_stop,
             wbai_login_start,

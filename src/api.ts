@@ -394,6 +394,10 @@ export const wbaiSwitchAccount = (accountId: string) =>
 export const wbaiRemoveAccount = (accountId: string) =>
   invoke<WbaiAccount>("wbai_remove_account", { accountId });
 
+/** 自动路由开关：当前账号额度用尽时，自动换下一个账号重试这次请求。 */
+export const wbaiAutoRoute = (enabled: boolean) =>
+  invoke<{ autoRoute: boolean }>("wbai_auto_route", { enabled });
+
 /** 模型目录 + 当前勾选 + 上次探测结论。目录在后端有 30 秒缓存，随取随用。 */
 export const wbaiModels = () => invoke<WbaiModels>("wbai_models");
 

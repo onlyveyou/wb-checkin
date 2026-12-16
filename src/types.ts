@@ -516,6 +516,8 @@ export interface WbaiStatus {
   dataDir?: string;
   loggedIn: boolean;
   account?: string | null;
+  /** 自动路由：当前账号额度用尽时自动换下一个账号重试（持久化在 accounts.json）。 */
+  autoRoute?: boolean;
   /** 目录规模。头部一行直接显示，省掉一次额外请求。 */
   models?: { total: number; free: number; selected: number };
 }

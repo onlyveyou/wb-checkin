@@ -360,6 +360,9 @@ fn account_id_of(jwt: &str, account: Option<&str>) -> String {
 struct Store {
     current: Option<String>,
     accounts: Vec<Value>,
+    /// 自动路由：当前账号额度用尽 / 被限流时，是否自动换下一个账号重试这次请求。
+    /// 默认关闭，只有用户在面板里明确打开才生效。
+    auto_route: bool,
 }
 
 fn read_store() -> Store {
@@ -377,6 +380,10 @@ fn read_store() -> Store {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     accounts,
+                    auto_route: value
+                        .get("autoRoute")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 };
             }
         }
@@ -389,6 +396,7 @@ fn migrate_legacy() -> Store {
     let empty = Store {
         current: None,
         accounts: Vec::new(),
+        auto_route: false,
     };
     let Ok(text) = fs::read_to_string(token_file()) else {
         return empty;
@@ -418,6 +426,7 @@ fn migrate_legacy() -> Store {
             "refreshToken": value.get("refreshToken").cloned().unwrap_or(Value::Null),
             "savedAt": value.get("savedAt").cloned().unwrap_or(json!(paths::now_ms())),
         })],
+        auto_route: false,
     };
     // 写成功再改名：写失败就下次再迁，不能先把唯一的登录态弄丢。
     if write_store(&store).is_ok() {
@@ -428,7 +437,11 @@ fn migrate_legacy() -> Store {
 
 fn write_store(store: &Store) -> Result<(), String> {
     ensure_dir()?;
-    let value = json!({ "current": store.current, "accounts": store.accounts });
+    let value = json!({
+        "current": store.current,
+        "accounts": store.accounts,
+        "autoRoute": store.auto_route,
+    });
     let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     // write_private 会处理 0600 与跨平台差异。
     paths::write_private(&accounts_file(), &text)
@@ -2017,6 +2030,221 @@ pub fn switch_account(id: &str) -> Result<Value, String> {
     Ok(account())
 }
 
+// ---------------------------------------------------------------------------
+// 自动路由
+// ---------------------------------------------------------------------------
+
+/// 自动路由的候选账号：当前账号排第一，其余按登录列表顺序顺延（尾部回绕到头部）。
+/// 只取还有 accessToken 的条目；空壳记录直接跳过，不让它占掉一次重试。
+#[derive(Clone)]
+struct RouteCandidate {
+    id: String,
+    access: String,
+    account: Option<String>,
+}
+
+fn route_candidates(store: &Store) -> Vec<RouteCandidate> {
+    let total = store.accounts.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let current_id = current_entry(store)
+        .and_then(|entry| entry.get("id").and_then(Value::as_str))
+        .map(str::to_string);
+    let start = store
+        .accounts
+        .iter()
+        .position(|entry| entry.get("id").and_then(Value::as_str) == current_id.as_deref())
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(total);
+    for offset in 0..total {
+        let entry = &store.accounts[(start + offset) % total];
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(token) = entry_token(entry) else {
+            continue;
+        };
+        out.push(RouteCandidate {
+            id: id.to_string(),
+            access: token.access,
+            account: token.account,
+        });
+    }
+    out
+}
+
+fn candidate_label(candidate: &RouteCandidate) -> String {
+    candidate
+        .account
+        .clone()
+        .unwrap_or_else(|| candidate.id.clone())
+}
+
+/// 自动路由开关（持久化在 accounts.json 的 `autoRoute`，默认关）。
+pub fn set_auto_route(enabled: bool) -> Result<Value, String> {
+    let mut store = read_store();
+    store.auto_route = enabled;
+    write_store(&store)?;
+    log_line(&format!(
+        "自动路由：{}",
+        if enabled { "已开启（额度用尽自动切下一个账号）" } else { "已关闭" }
+    ));
+    Ok(json!({ "autoRoute": enabled }))
+}
+
+/// 自动路由成功后把「使用中」切到真正出字的账号：后续请求直接走它，不用每次再
+/// 把已经空了的号试一遍。探测缓存按当前账号的口径算，换号后清掉重测。
+fn auto_switch_to(candidate: &RouteCandidate) {
+    let mut store = read_store();
+    if !store
+        .accounts
+        .iter()
+        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(candidate.id.as_str()))
+    {
+        return;
+    }
+    store.current = Some(candidate.id.clone());
+    match write_store(&store) {
+        Ok(()) => {
+            let _ = fs::remove_file(probe_file());
+        }
+        Err(error) => log_line(&format!("自动路由写回当前账号失败：{error}")),
+    }
+}
+
+/// 一次转发失败。`status: None` 表示压根没连上（TLS / 超时）。
+struct AttemptError {
+    status: Option<u16>,
+    text: String,
+    retryable: bool,
+}
+
+impl AttemptError {
+    fn describe(&self) -> String {
+        match self.status {
+            Some(code) => format!("HTTP {code}"),
+            None => "连不上".into(),
+        }
+    }
+}
+
+/// 这次失败该不该换下一个账号再试。
+///
+/// 值得换号：额度用尽（quota / 6004 / resetAt）、被限流（429）、账号类型不支持这个
+/// 模型（换个高等级账号可能就行）、以及令牌彻底失效（401/403 刷新也救不回来、402）。
+/// 不值得换号：请求本身有问题（400 参数错、404 模型不存在等）—— 换谁结果都一样。
+fn switchable_failure(status: u16, body: &str) -> bool {
+    if matches!(status, 401 | 402 | 403 | 429) {
+        return true;
+    }
+    let code = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("code").and_then(Value::as_i64));
+    matches!(
+        classify_probe_error(code, body).0,
+        "quota" | "rate_limit" | "not_allowed"
+    )
+}
+
+/// 用指定账号把一次对话请求发到上游。401/403 先用该账号自己的 refreshToken 刷一次，
+/// 连不上重试两次（上游偶发 TLS 抖动）。成功（2xx）返回响应；否则返回失败详情。
+async fn send_chat(
+    candidate: &RouteCandidate,
+    conversation: &str,
+    payload: &Value,
+) -> Result<reqwest::Response, AttemptError> {
+    let mut access = candidate.access.clone();
+    let mut refreshed = false;
+    let mut attempt = 0usize;
+    loop {
+        let sent = client()
+            .post(format!("{API}/v2/chat/completions"))
+            .headers(upstream_headers(&access, Some(conversation)))
+            .json(payload)
+            .send()
+            .await;
+        match sent {
+            Ok(response) => {
+                let status = response.status();
+                if matches!(status.as_u16(), 401 | 403) && !refreshed {
+                    refreshed = true;
+                    match refresh_entry(&candidate.id, &access).await {
+                        Ok(fresh) => {
+                            access = fresh;
+                            continue;
+                        }
+                        Err(error) => log_line(&format!("刷新失败：{error}")),
+                    }
+                }
+                if status.is_success() {
+                    return Ok(response);
+                }
+                let text = response.text().await.unwrap_or_default();
+                return Err(AttemptError {
+                    status: Some(status.as_u16()),
+                    retryable: switchable_failure(status.as_u16(), &text),
+                    text,
+                });
+            }
+            Err(error) => {
+                log_line(&format!("建连失败 第{}次：{error}", attempt + 1));
+                if attempt == 2 {
+                    return Err(AttemptError {
+                        status: None,
+                        text: format!("连不上国际版（试了 3 次）：{error}"),
+                        retryable: false,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(400 * (1 << attempt))).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// 所有候选账号都失败后，把第一个失败（也就是用户正在用的那个号的原始错误）原样
+/// 交回客户端：记错误列表、写探测缓存（带 resetAt 时给模型行显示恢复倒计时）、透传 body。
+fn upstream_failure(model: &str, failure: AttemptError) -> Response<Body> {
+    let Some(status) = failure.status else {
+        crate::errors::record("wbai", "国际版", model, 502, &failure.text);
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            format!("上游不可达：{}", failure.text),
+        );
+    };
+    let text = failure.text;
+    log_line(&format!(
+        "上游 {status} model={model}：{}",
+        text.chars().take(300).collect::<String>()
+    ));
+    // 免费额度用尽会带 resetAt：把结论写进探测缓存，模型行才能显示恢复倒计时。
+    if let Some(reset) = reset_at_ms(&text) {
+        let mut cache = read_probe_cache();
+        cache.insert(
+            model.to_string(),
+            json!({
+                "ok": false,
+                "status": "quota",
+                "error": "用量已用完",
+                "resetAt": reset,
+                "at": paths::now_ms(),
+            }),
+        );
+        write_probe_cache(&cache);
+    }
+    // 面板/弹框要的是「哪类模型 + 一句人话」，原始 JSON 里 displayMsg.zh 才是这句。
+    crate::errors::record("wbai", "国际版", model, status, &crate::errors::brief(&text));
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) => json_response(code, value),
+        Err(_) => json_response(
+            code,
+            json!({ "error": { "message": text.chars().take(600).collect::<String>() } }),
+        ),
+    }
+}
+
 /// 从本机移除一个账号。移除当前账号时自动切到列表里的下一个。
 pub fn remove_account(id: &str) -> Value {
     let mut store = read_store();
@@ -2192,6 +2420,7 @@ pub async fn status() -> Value {
         "dataDir": data_dir().to_string_lossy(),
         "loggedIn": token.is_some(),
         "account": token.as_ref().and_then(|t| t.account.clone()),
+        "autoRoute": read_store().auto_route,
     });
     // 头部一行要显示「共 N 个 · M 个免费 · K 个已选」，目录有 30 秒缓存，成本可忽略。
     let catalog = catalog_cached();
@@ -2525,103 +2754,72 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
         .map(|list| list.len())
         .unwrap_or(0);
 
-    let Some(token) = read_token() else {
+    let store = read_store();
+    let auto_route = store.auto_route;
+    let mut candidates = route_candidates(&store);
+    if !auto_route {
+        // 关着自动路由时只认当前账号，行为和以前完全一致。
+        candidates.truncate(1);
+    }
+    if candidates.is_empty() {
         crate::errors::record("wbai", "国际版", &model, 401, "还没有登录国际版账号");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "还没有登录国际版账号");
-    };
+    }
+    let started_id = candidates[0].id.clone();
+    let started_label = candidate_label(&candidates[0]);
 
-    // 401/403 时刷新一次再重试；连不上则重试两次（上游偶发 TLS 抖动）。
-    let mut access = token.access;
-    let mut response = None;
-    for attempt in 0..3 {
-        let result = client()
-            .post(format!("{API}/v2/chat/completions"))
-            .headers(upstream_headers(&access, Some(&conversation)))
-            .json(&payload)
-            .send()
-            .await;
-        match result {
-            Ok(value) => {
-                let status = value.status();
-                if matches!(status.as_u16(), 401 | 403) && attempt == 0 {
-                    match refresh_token().await {
-                        Ok(fresh) => {
-                            access = fresh;
-                            continue;
-                        }
-                        Err(error) => {
-                            log_line(&format!("刷新失败：{error}"));
-                        }
-                    }
-                }
-                response = Some(value);
+    // 按候选顺序尝试：只有当前账号失败在「账号侧」（额度用尽 / 限流 / 不支持 / 令牌失效）
+    // 且自动路由开着，才轮到下一个账号。失败都发生在流开始之前，客户端还没拿到任何
+    // 字节，换号重发对它完全透明。
+    let mut chosen: Option<(RouteCandidate, reqwest::Response)> = None;
+    let mut first_failure: Option<AttemptError> = None;
+    let total = candidates.len();
+    for (index, candidate) in candidates.iter().enumerate() {
+        match send_chat(candidate, &conversation, &payload).await {
+            Ok(response) => {
+                chosen = Some((candidate.clone(), response));
                 break;
             }
-            Err(error) => {
-                log_line(&format!("建连失败 第{}次：{error}", attempt + 1));
-                if attempt == 2 {
-                    crate::errors::record(
-                        "wbai",
-                        "国际版",
-                        &model,
-                        502,
-                        &format!("连不上国际版（试了 3 次）：{error}"),
-                    );
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("上游不可达：{error}"),
-                    );
+            Err(failure) => {
+                let more = auto_route && failure.retryable && index + 1 < total;
+                if auto_route && failure.retryable {
+                    log_line(&format!(
+                        "账号 {} 不可用（{}），{}",
+                        candidate_label(candidate),
+                        failure.describe(),
+                        if more {
+                            "自动换下一个账号重试"
+                        } else {
+                            "后面没有可用账号了"
+                        }
+                    ));
                 }
-                tokio::time::sleep(Duration::from_millis(400 * (1 << attempt))).await;
+                if first_failure.is_none() {
+                    first_failure = Some(failure);
+                }
+                if !more {
+                    break;
+                }
             }
         }
     }
 
-    let Some(response) = response else {
-        return error_response(StatusCode::BAD_GATEWAY, "上游没有返回");
+    let Some((candidate, response)) = chosen else {
+        let Some(failure) = first_failure else {
+            return error_response(StatusCode::BAD_GATEWAY, "上游没有返回");
+        };
+        return upstream_failure(&model, failure);
     };
 
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
+    // 真的用上了后面的账号：把「使用中」落到它上面，后续请求直接走它，不用每次再白试
+    // 一遍已经空了的号。
+    if candidate.id != started_id {
+        auto_switch_to(&candidate);
         log_line(&format!(
-            "上游 {status} model={model}：{}",
-            text.chars().take(300).collect::<String>()
+            "自动路由：{} → {}（后续请求直接用新账号）",
+            started_label,
+            candidate_label(&candidate)
         ));
-        // 免费额度用尽会带 resetAt：把结论写进探测缓存，模型行才能显示恢复倒计时。
-        if let Some(reset) = reset_at_ms(&text) {
-            let mut cache = read_probe_cache();
-            cache.insert(
-                model.clone(),
-                json!({
-                    "ok": false,
-                    "status": "quota",
-                    "error": "用量已用完",
-                    "resetAt": reset,
-                    "at": paths::now_ms(),
-                }),
-            );
-            write_probe_cache(&cache);
-        }
-        // 面板/弹框要的是「哪类模型 + 一句人话」，原始 JSON 里 displayMsg.zh 才是这句。
-        crate::errors::record(
-            "wbai",
-            "国际版",
-            &model,
-            status.as_u16(),
-            &crate::errors::brief(&text),
-        );
-        // 上游的错误体本身就是给客户端看的，能原样透就原样透。
-        return match serde_json::from_str::<Value>(&text) {
-            Ok(value) => json_response(
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                value,
-            ),
-            Err(_) => json_response(
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                json!({ "error": { "message": text.chars().take(600).collect::<String>() } }),
-            ),
-        };
     }
 
     if !want_stream {
@@ -3425,7 +3623,7 @@ mod tests {
     fn re_login_same_account_replaces_instead_of_appending() {
         let first = fake_jwt(json!({"email": "a@b.c", "exp": 2_000_000_000i64}));
         let second = fake_jwt(json!({"email": "a@b.c", "exp": 2_000_100_000i64}));
-        let mut store = Store { current: None, accounts: Vec::new() };
+        let mut store = Store { current: None, accounts: Vec::new(), auto_route: false };
 
         upsert_token(&mut store, &first, None, Some("a@b.c"));
         upsert_token(&mut store, &second, Some("r2"), Some("a@b.c"));
@@ -3443,7 +3641,7 @@ mod tests {
     fn second_account_is_appended_and_becomes_current() {
         let a = fake_jwt(json!({"sub": "u1"}));
         let b = fake_jwt(json!({"sub": "u2"}));
-        let mut store = Store { current: None, accounts: Vec::new() };
+        let mut store = Store { current: None, accounts: Vec::new(), auto_route: false };
 
         upsert_token(&mut store, &a, None, Some("a"));
         upsert_token(&mut store, &b, None, Some("b"));
@@ -3470,6 +3668,7 @@ mod tests {
                 account_entry("u1", "a", "tok-a"),
                 account_entry("u2", "b", "tok-b"),
             ],
+            auto_route: false,
         };
         assert_eq!(token_of(&store).map(|t| t.access).as_deref(), Some("tok-a"));
         assert_eq!(account_view(&store)["account"], "a");
@@ -3512,6 +3711,7 @@ mod tests {
                 account_entry("u1", "a", "tok-a"),
                 account_entry("u2", "b", "tok-b"),
             ],
+            auto_route: false,
         };
         assert!(drop_account(&mut store, "u1"));
         assert_eq!(store.accounts.len(), 1);
@@ -3562,6 +3762,7 @@ mod tests {
                 },
                 account_entry("u2", "b", "tok-b"),
             ],
+            auto_route: false,
         };
         let view = account_view(&store);
         let accounts = view["accounts"].as_array().unwrap();
@@ -3569,5 +3770,51 @@ mod tests {
         assert_eq!(accounts[0]["checkinFailedToday"], false);
         assert_eq!(accounts[1]["checkedToday"], false);
         assert_eq!(accounts[1]["checkinFailedToday"], false);
+    }
+
+    #[test]
+    fn route_candidates_start_with_current_and_wrap_around() {
+        let store = Store {
+            current: Some("u2".into()),
+            accounts: vec![
+                account_entry("u1", "a", "tok-a"),
+                account_entry("u2", "b", "tok-b"),
+                account_entry("u3", "c", "tok-c"),
+            ],
+            auto_route: true,
+        };
+        let ids: Vec<String> = route_candidates(&store).into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["u2", "u3", "u1"], "当前账号优先，其余按列表顺序顺延");
+
+        // token 为空的记录不能占掉一次重试
+        let broken = Store {
+            current: Some("u1".into()),
+            accounts: vec![
+                account_entry("u1", "a", ""),
+                account_entry("u2", "b", "tok-b"),
+            ],
+            auto_route: true,
+        };
+        let ids: Vec<String> = route_candidates(&broken).into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["u2"]);
+    }
+
+    #[test]
+    fn switchable_failures_cover_quota_and_skip_bad_requests() {
+        // 免费额度用尽（6004 + resetAt）→ 换号
+        assert!(switchable_failure(
+            400,
+            r#"{"code":6004,"msg":"usage exceeds frequency limit","resetAt":1796437718}"#
+        ));
+        // 限流 / 账号类型不支持 → 换号
+        assert!(switchable_failure(429, "rate limit"));
+        assert!(switchable_failure(400, r#"{"code":11158,"msg":"not allowed for user type"}"#));
+        // 令牌彻底失效 → 换号
+        assert!(switchable_failure(401, "unauthorized"));
+        assert!(switchable_failure(403, "forbidden"));
+        // 请求本身写错 → 不换号
+        assert!(!switchable_failure(400, r#"{"code":11128,"msg":"bad request"}"#));
+        assert!(!switchable_failure(404, r#"{"msg":"model does not exist"}"#));
+        assert!(!switchable_failure(500, r#"{"msg":"internal error"}"#));
     }
 }

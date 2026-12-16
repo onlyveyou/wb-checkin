@@ -371,6 +371,7 @@ export default function WbaiPanel({
   const creditsReady = creditRows.some((row) => row.ok);
   const pendingAccounts = accounts.filter((item) => !item.checkedToday);
   const allCheckedIn = accounts.length > 0 && pendingAccounts.length === 0;
+  const autoRoute = status?.autoRoute === true;
   const creditOf = (id: string): WbaiCreditRow | null =>
     creditRows.find((row) => row.id === id) ?? null;
   const creditLabel = (id: string): string => {
@@ -398,7 +399,7 @@ export default function WbaiPanel({
           </div>
           <div className="ferry-sub">
             {running
-              ? `${status?.endpoint ?? ""} · ${status?.account ?? "未知账号"}`
+              ? `${status?.endpoint ?? ""} · ${status?.account ?? "未知账号"}${autoRoute ? " · 自动路由已开" : ""}`
               : loggedIn
                 ? "启动后只监听 127.0.0.1；不启动时不占用任何端口"
                 : "登录后即可把 workbuddyAI 的模型接进国内版，国内账户与积分都不受影响"}
@@ -505,6 +506,23 @@ export default function WbaiPanel({
         )}
       </div>
       <div className="panel settings">
+        <div className="row">
+          <div>
+            <div className="row-label">自动路由</div>
+            <div className="row-hint">
+              正在用的账号额度用尽或被限流时，自动换到下一个账号重试这次请求，并把它设为「使用中」——
+              重试发生在数据开始返回之前，客户端无感；下一个也用尽就继续顺延。关闭时只用手动选中的账号。
+            </div>
+          </div>
+          <button
+            className="switch"
+            data-on={autoRoute}
+            aria-label="自动路由"
+            title={autoRoute ? "已开启：额度用尽自动切下一个账号" : "已关闭：只用手动选中的账号"}
+            disabled={busy !== null || accounts.length === 0}
+            onClick={() => run("auto-route", () => api.wbaiAutoRoute(!autoRoute))}
+          />
+        </div>
         {accounts.map((item) => (
           <div className="row" key={item.id}>
             <div>
