@@ -1606,9 +1606,7 @@ export default function App() {
               <div className="sys-sub">
                 {sys?.swapUsed == null || sys?.swapTotal == null
                   ? "读取中"
-                  : sys.swapTotal === 0
-                    ? "当前未使用"
-                    : `${formatBytes(sys.swapUsed)} / ${formatBytes(sys.swapTotal)}`}
+                  : `${formatBytes(sys.swapUsed)} / ${formatBytes(sys.swapTotal)}`}
               </div>
             </div>
           </div>
