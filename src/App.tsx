@@ -1592,6 +1592,25 @@ export default function App() {
               </div>
               <div className="sys-sub">最近一秒的平均速率，回环流量不计入</div>
             </div>
+
+            <div className="sys-block">
+              <div className="sys-label">交换空间（swap）</div>
+              <div className="sys-value">
+                {sys?.swapPercent == null ? "—" : `${Math.round(sys.swapPercent)}%`}
+              </div>
+              <div className="sys-bar">
+                <span
+                  style={{ width: `${Math.min(100, Math.max(0, sys?.swapPercent ?? 0))}%` }}
+                />
+              </div>
+              <div className="sys-sub">
+                {sys?.swapUsed == null || sys?.swapTotal == null
+                  ? "读取中"
+                  : sys.swapTotal === 0
+                    ? "当前未使用"
+                    : `${formatBytes(sys.swapUsed)} / ${formatBytes(sys.swapTotal)}`}
+              </div>
+            </div>
           </div>
         </div>
 

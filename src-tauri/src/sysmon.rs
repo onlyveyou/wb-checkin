@@ -101,6 +101,63 @@ pub fn disk() -> Option<(u64, u64)> {
 }
 
 // ---------------------------------------------------------------------------
+// 交换空间（swap）
+// ---------------------------------------------------------------------------
+
+/// `struct xsw_usage`（`sysctl vm.swapusage`）：macOS 动态 swap 文件的用量。
+///
+/// 最后一个字段内核里是 `boolean_t`（4 字节 int），这里按 `u32` 对齐；
+/// 整个结构 32 字节，与 `sizeof(xsw_usage)` 一致。
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XswUsage {
+    total: u64,
+    avail: u64,
+    used: u64,
+    pagesize: u32,
+    encrypted: u32,
+}
+
+/// swap 的「总量 / 已用」字节数。macOS 未触发换页时 total 与 used 都是 0。
+#[cfg(target_os = "macos")]
+pub fn swap() -> Option<(u64, u64)> {
+    let mut usage = XswUsage::default();
+    let mut size = std::mem::size_of::<XswUsage>() as libc::size_t;
+    // SAFETY: 名字是以 NUL 结尾的静态字节串；缓冲区大小正好是内核期望的
+    // `xsw_usage`（32 字节），newp 传空表示只读不写。
+    let rc = unsafe {
+        libc::sysctlbyname(
+            b"vm.swapusage\0".as_ptr() as *const libc::c_char,
+            &mut usage as *mut XswUsage as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some((usage.total, usage.used))
+}
+
+/// Windows 没有独立的 swap 计数器：`GlobalMemoryStatusEx` 的「提交上限」
+/// 包含物理内存 + 分页文件，因此 swap 总量取两者之差、已用再减去分页文件空闲。
+#[cfg(target_os = "windows")]
+pub fn swap() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    let total = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
+    let free = status
+        .ullAvailPageFile
+        .saturating_sub(status.ullAvailPhys)
+        .min(total);
+    Some((total, total.saturating_sub(free)))
+}
+
+// ---------------------------------------------------------------------------
 // 网速
 // ---------------------------------------------------------------------------
 
@@ -238,6 +295,9 @@ pub struct Sample {
     pub disk_total: Option<u64>,
     pub disk_used: Option<u64>,
     pub disk_percent: Option<f64>,
+    pub swap_total: Option<u64>,
+    pub swap_used: Option<u64>,
+    pub swap_percent: Option<f64>,
     pub net_down: Option<f64>,
     pub net_up: Option<f64>,
     pub cpu_percent: Option<f64>,
@@ -250,6 +310,9 @@ static LAST: Mutex<Sample> = Mutex::new(Sample {
     disk_total: None,
     disk_used: None,
     disk_percent: None,
+    swap_total: None,
+    swap_used: None,
+    swap_percent: None,
     net_down: None,
     net_up: None,
     cpu_percent: None,
@@ -262,6 +325,9 @@ impl Sample {
             "diskPercent": self.disk_percent,
             "diskTotal": self.disk_total,
             "diskUsed": self.disk_used,
+            "swapPercent": self.swap_percent,
+            "swapTotal": self.swap_total,
+            "swapUsed": self.swap_used,
             "netDown": self.net_down,
             "netUp": self.net_up,
             "cpuPercent": self.cpu_percent,
@@ -295,10 +361,14 @@ pub fn snapshot() -> Value {
     }
 
     let disk = self::disk();
+    let swap = self::swap();
     Sample {
         disk_total: disk.map(|(total, _)| total),
         disk_used: disk.map(|(_, used)| used),
         disk_percent: disk.map(|(total, used)| percent(used, total)),
+        swap_total: swap.map(|(total, _)| total),
+        swap_used: swap.map(|(_, used)| used),
+        swap_percent: swap.map(|(total, used)| percent(used, total)),
         mem_percent: read_memory_percent(),
         ..Sample::default()
     }
@@ -481,10 +551,14 @@ pub fn spawn(app: AppHandle) {
             previous_at = tick_at;
 
             let disk = disk();
+            let swap = swap();
             let mut sample = Sample {
                 disk_total: disk.map(|(total, _)| total),
                 disk_used: disk.map(|(_, used)| used),
                 disk_percent: disk.map(|(total, used)| percent(used, total)),
+                swap_total: swap.map(|(total, _)| total),
+                swap_used: swap.map(|(_, used)| used),
+                swap_percent: swap.map(|(total, used)| percent(used, total)),
                 mem_percent: read_memory_percent(),
                 ..Sample::default()
             };
@@ -673,6 +747,20 @@ mod tests {
     fn net_totals_returns_a_reading() {
         let (rx, tx) = net_totals().expect("应能读到网卡计数");
         assert!(rx > 0 || tx > 0, "收发计数不应同时为 0");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn xsw_usage_layout_matches_kernel_header() {
+        // sizeof(struct xsw_usage) = 32：三个 u64 + u32 + 4 字节布尔
+        assert_eq!(std::mem::size_of::<XswUsage>(), 32);
+    }
+
+    #[test]
+    fn swap_returns_a_reading() {
+        let (total, used) = swap().expect("应能读到 swap 用量");
+        // macOS 未触发换页时两者都为 0，这是合法读数
+        assert!(used <= total, "已用 {used} 超过总量 {total}");
     }
 
     #[test]

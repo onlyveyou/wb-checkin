@@ -59,6 +59,9 @@ export interface SysMetrics {
   diskPercent: number | null;
   diskTotal: number | null;
   diskUsed: number | null;
+  swapPercent: number | null;
+  swapTotal: number | null;
+  swapUsed: number | null;
   netDown: number | null;
   netUp: number | null;
   cpuPercent: number | null;
