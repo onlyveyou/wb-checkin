@@ -130,6 +130,71 @@ fn meta_index(responses: &[&Value]) -> HashMap<String, (String, String)> {
     index
 }
 
+/// 当前套餐状态。summary 的 `SubscriptionPackageName` / `SubscriptionPackageCode`
+/// 给出套餐名与商品码，`IsPaidUser` 说明是否付费；付费套餐的到期时间与续费
+/// 标记，在 paid-packages 里同商品码的条目上（`CycleEndTime` / `AutoRenewFlag`）。
+struct PlanInfo {
+    name: String,
+    code: String,
+    paid: bool,
+    expires_at: Option<String>,
+    auto_renew: Option<bool>,
+}
+
+fn plan_of(summary: &Value, paid: &Value) -> PlanInfo {
+    let data = summary.get("data");
+    let name = data
+        .and_then(|d| d.get("SubscriptionPackageName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let code = data
+        .and_then(|d| d.get("SubscriptionPackageCode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let paid_user = data
+        .and_then(|d| d.get("IsPaidUser"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut expires_at: Option<String> = None;
+    let mut auto_renew: Option<bool> = None;
+    if !code.is_empty() {
+        for item in array_at(paid, "Accounts") {
+            if text_of(&item, "PackageCode") != code {
+                continue;
+            }
+            let end = text_of(&item, "CycleEndTime");
+            if expires_at.is_none() && !end.is_empty() {
+                expires_at = Some(end);
+            }
+            if auto_renew.is_none() {
+                auto_renew = match item.get("AutoRenewFlag") {
+                    Some(Value::Bool(flag)) => Some(*flag),
+                    Some(Value::Number(number)) => number.as_i64().map(|value| value == 1),
+                    Some(Value::String(text)) => match text.trim() {
+                        "1" | "true" => Some(true),
+                        "0" | "false" => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    PlanInfo {
+        name,
+        code,
+        paid: paid_user,
+        expires_at,
+        auto_renew,
+    }
+}
+
 fn merge_patch(target: &mut Value, patch: &Value) {
     if let (Some(dst), Some(src)) = (target.as_object_mut(), patch.as_object()) {
         for (key, value) in src {
@@ -207,6 +272,8 @@ async fn fetch_once(account: &Value) -> Value {
         .min()
         .map(String::from);
 
+    let plan = plan_of(&summary, &paid);
+
     json!({
         "ok": true,
         "finishedAt": crate::paths::now_ms(),
@@ -216,6 +283,11 @@ async fn fetch_once(account: &Value) -> Value {
         "unit": if unit.is_empty() { "credits".to_string() } else { unit },
         "nearestExpiry": nearest_expiry,
         "packages": packages,
+        "planName": plan.name,
+        "planCode": plan.code,
+        "planPaid": plan.paid,
+        "planExpiresAt": plan.expires_at,
+        "planAutoRenew": plan.auto_renew,
     })
 }
 
@@ -630,6 +702,38 @@ mod tests {
             .map(|(_, value)| value.clone())
             .expect("应有 Origin");
         assert_eq!(origin, api::DEFAULT_BASE);
+    }
+
+    #[test]
+    fn plan_of_reads_trial_and_paid_package_details() {
+        // 体验版：有套餐名、没有商品码，paid 为空
+        let trial = json!({ "data": {
+            "SubscriptionPackageName": "体验版",
+            "SubscriptionPackageCode": "",
+            "IsPaidUser": false
+        }});
+        let plan = plan_of(&trial, &json!({ "data": { "Accounts": [] }}));
+        assert_eq!(plan.name, "体验版");
+        assert!(plan.code.is_empty());
+        assert!(!plan.paid);
+        assert!(plan.expires_at.is_none());
+        assert!(plan.auto_renew.is_none());
+
+        // 付费套餐：按商品码对上 paid 条目，取到期与续费
+        let paid_summary = json!({ "data": {
+            "SubscriptionPackageName": "专业版",
+            "SubscriptionPackageCode": "TCACA_code_002_AkiJS3ZHF5",
+            "IsPaidUser": true
+        }});
+        let paid = json!({ "data": { "Accounts": [
+            { "PackageCode": "other", "CycleEndTime": "2027-01-01 00:00:00", "AutoRenewFlag": 1 },
+            { "PackageCode": "TCACA_code_002_AkiJS3ZHF5", "CycleEndTime": "2027-02-01 00:00:00", "AutoRenewFlag": 0 }
+        ]}});
+        let plan = plan_of(&paid_summary, &paid);
+        assert_eq!(plan.name, "专业版");
+        assert!(plan.paid);
+        assert_eq!(plan.expires_at.as_deref(), Some("2027-02-01 00:00:00"));
+        assert_eq!(plan.auto_renew, Some(false));
     }
 
     #[test]

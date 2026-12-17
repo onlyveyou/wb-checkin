@@ -7,6 +7,12 @@
 
 ## [未发布]
 
+## [1.8.3] - 2026-12-17
+
+### 新增
+
+- 账号套餐状态显示：从积分接口解析 `SubscriptionPackageName` / `SubscriptionPackageCode` / `IsPaidUser` 及付费套餐的到期时间与自动续费标记，国内账号行与 WorkBuddyAI 账号行显示套餐标签（悬停可看到期与续费信息）
+
 ## [1.8.2] - 2026-12-17
 
 ### 新增

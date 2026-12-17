@@ -827,7 +827,8 @@ body,
 
 .tag-current,
 .tag-billing,
-.tag-independent {
+.tag-independent,
+.tag-plan {
   border-radius: 5px;
   height: 18px;
   padding: 0 6px;
@@ -851,6 +852,12 @@ body,
 .tag-independent {
   background: var(--fill);
   color: var(--muted);
+  border-color: transparent;
+}
+
+.tag-plan {
+  background: var(--accent-soft);
+  color: var(--accent);
   border-color: transparent;
 }
 

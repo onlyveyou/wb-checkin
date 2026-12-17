@@ -143,6 +143,16 @@ export interface CreditItem {
   unit?: string;
   nearestExpiry?: string | null;
   packages?: CreditPackage[];
+  /** 当前套餐名（如「体验版」「专业版」），来自 summary 的 SubscriptionPackageName。 */
+  planName?: string | null;
+  /** 付费套餐商品码；免费/体验版为空。 */
+  planCode?: string | null;
+  /** 是否付费用户（summary 的 IsPaidUser）。 */
+  planPaid?: boolean;
+  /** 付费套餐周期结束时间；仅付费且有对应 paid-packages 条目时有值。 */
+  planExpiresAt?: string | null;
+  /** 是否自动续费；未知为 null。 */
+  planAutoRenew?: boolean | null;
 }
 
 export interface CreditSummary {
@@ -659,6 +669,11 @@ export interface WbaiCreditRow {
   used?: number | null;
   unit?: string | null;
   nearestExpiry?: string | null;
+  planName?: string | null;
+  planCode?: string | null;
+  planPaid?: boolean;
+  planExpiresAt?: string | null;
+  planAutoRenew?: boolean | null;
 }
 
 export interface WbaiCredits {

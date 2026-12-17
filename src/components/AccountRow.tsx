@@ -34,6 +34,20 @@ function formatExpiry(value: string): string {
   return value.slice(0, 10);
 }
 
+/** 套餐标签的悬停说明：套餐名 + 到期 + 续费状态，有哪项写哪项。 */
+function planHint(credits: CreditItem): string {
+  const parts = [`套餐：${credits.planName ?? "未知"}`];
+  if (credits.planExpiresAt) {
+    parts.push(`${formatExpiry(credits.planExpiresAt)} 到期`);
+  }
+  if (credits.planAutoRenew === true) {
+    parts.push("自动续费");
+  } else if (credits.planAutoRenew === false) {
+    parts.push("不自动续费");
+  }
+  return parts.join(" · ");
+}
+
 export default function AccountRow({
   account,
   index,
@@ -139,6 +153,11 @@ export default function AccountRow({
             {account.tokenOwner === "checkin" && (
               <span className="tag-independent" title="凭证来自本应用内的独立登录，不随客户端刷新而失效">
                 独立凭证
+              </span>
+            )}
+            {credits?.ok && credits.planName && (
+              <span className="tag-plan" title={planHint(credits)}>
+                {credits.planName}
               </span>
             )}
           </div>

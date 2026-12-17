@@ -1527,6 +1527,21 @@ body.popover-body {
   letter-spacing: 0.2px;
 }
 
+/* 套餐标记：来自积分接口的套餐名（体验版/专业版等），与「当前登录」「当前额度」同款尺寸 */
+.tag-plan {
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
 .account.billing {
   box-shadow: inset 3px 0 0 var(--warn);
   background: linear-gradient(90deg, var(--warn-soft) 0%, transparent 42%);

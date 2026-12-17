@@ -530,6 +530,26 @@ export default function WbaiPanel({
                 {item.account ?? "未知账号"}
                 {item.current && <span className="pill ok acct-badge">使用中</span>}
                 {item.expired && <span className="pill danger acct-badge">已过期</span>}
+                {creditOf(item.id)?.ok && creditOf(item.id)?.planName && (
+                  <span
+                    className="pill acct-badge"
+                    title={[
+                      `套餐：${creditOf(item.id)?.planName}`,
+                      creditOf(item.id)?.planExpiresAt
+                        ? `${(creditOf(item.id)?.planExpiresAt ?? "").slice(0, 10)} 到期`
+                        : null,
+                      creditOf(item.id)?.planAutoRenew === true
+                        ? "自动续费"
+                        : creditOf(item.id)?.planAutoRenew === false
+                          ? "不自动续费"
+                          : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  >
+                    {creditOf(item.id)?.planName}
+                  </span>
+                )}
                 {item.checkedToday ? (
                   <span className="pill ok acct-badge" title="今日已签到，不会重复签到">
                     今日已签

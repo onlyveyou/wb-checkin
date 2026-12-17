@@ -1671,6 +1671,11 @@ pub async fn credits() -> Value {
             "unit": outcome.get("unit").cloned().unwrap_or(Value::Null),
             "nearestExpiry": outcome.get("nearestExpiry").cloned().unwrap_or(Value::Null),
             "packages": outcome.get("packages").cloned().unwrap_or(json!([])),
+            "planName": outcome.get("planName").cloned().unwrap_or(Value::Null),
+            "planCode": outcome.get("planCode").cloned().unwrap_or(Value::Null),
+            "planPaid": outcome.get("planPaid").cloned().unwrap_or(json!(false)),
+            "planExpiresAt": outcome.get("planExpiresAt").cloned().unwrap_or(Value::Null),
+            "planAutoRenew": outcome.get("planAutoRenew").cloned().unwrap_or(Value::Null),
         }));
     }
 
