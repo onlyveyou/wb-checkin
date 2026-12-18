@@ -46,7 +46,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
     menu::MenuEvent,
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow,
@@ -396,12 +396,14 @@ fn sys_metrics() -> Value {
 /// 勾选写进配置（重启后保留），同时更新 `sysmon` 里的位图，下一次采样就按新
 /// 勾选拼标题 —— 不用重启，也不用等配置重新加载。
 #[tauri::command]
-fn set_menubar_items(items: Vec<String>) -> Result<paths::AppConfig, String> {
+fn set_menubar_items(app: AppHandle, items: Vec<String>) -> Result<paths::AppConfig, String> {
     let mut config = paths::load_config();
     config.menubar_items = sysmon::normalize(&items);
     let config = config.normalized();
     paths::save_config(&config)?;
     sysmon::set_items(&config.menubar_items);
+    // 弹出菜单里「内存占用明细」这一组只在勾了内存时存在，勾选变化得重建菜单。
+    rebuild_tray_menus(&app)?;
     Ok(config)
 }
 
@@ -2056,6 +2058,8 @@ fn popover_resize(app: AppHandle, height: f64) {
 /// 由系统按菜单栏深浅色自动反色。
 #[cfg(target_os = "macos")]
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    // 先按配置灌入勾选位图：建菜单时要据此决定是否带「内存占用」那一组。
+    sysmon::set_items(&paths::load_config().menubar_items);
     // 先建网速、后建主图标：macOS 把新的状态栏项插在左边，
     // 这样排出来才是「硬盘/CPU/内存 在左，网速在右」。
     // 网速这个只显示文字，不给图标 —— 两个一模一样的图标并排反而难认。
@@ -2088,6 +2092,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 /// 图标用彩色应用图标，而不是 macOS 那张模板图 —— 模板图在 Windows 上会是一团黑。
 #[cfg(not(target_os = "macos"))]
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    sysmon::set_items(&paths::load_config().menubar_items);
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(tauri::include_image!("icons/32x32.png"))
         .tooltip("WB 签到 · 后台运行中")
@@ -2134,6 +2139,66 @@ pub(crate) fn tray_metrics_update(info: &str, net: &str) {
 #[cfg(target_os = "macos")]
 static TRAY_OVERVIEW: std::sync::Mutex<Vec<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// 弹出菜单里的「内存占用明细」组：每组第一项是标题，后面是进程行。
+/// 每份菜单各存一组（macOS 两个托盘各有一份，Windows 只有一份）。
+static TRAY_MEM: std::sync::Mutex<Vec<Vec<MenuItem<tauri::Wry>>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 刷新菜单里的内存占用明细文案。调用方在主线程或后台线程都可以 ——
+/// `MenuItem::set_text` 自己会切回主线程。
+pub(crate) fn tray_mem_refresh(_app: &AppHandle, header: &str, rows: &[String]) {
+    let groups: Vec<Vec<MenuItem<tauri::Wry>>> = match TRAY_MEM.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return,
+    };
+    for group in groups {
+        for (index, item) in group.iter().enumerate() {
+            let text = if index == 0 {
+                header.to_string()
+            } else {
+                rows.get(index - 1)
+                    .cloned()
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            let _ = item.set_text(text);
+        }
+    }
+}
+
+/// 按当前勾选重建两份托盘菜单。勾选「内存」时菜单里多一组进程明细，
+/// 不勾时这组整个不出现 —— 只能重建菜单，不能隐藏单项。
+#[cfg(target_os = "macos")]
+pub(crate) fn rebuild_tray_menus(app: &AppHandle) -> Result<(), String> {
+    if let Ok(mut guard) = TRAY_OVERVIEW.lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = TRAY_MEM.lock() {
+        guard.clear();
+    }
+    for id in [NET_TRAY_ID, TRAY_ID] {
+        if let Some(tray) = app.tray_by_id(id) {
+            let menu = build_tray_menu(app).map_err(|error| error.to_string())?;
+            tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+        }
+    }
+    tray_overview_refresh();
+    sysmon::refresh_tray_memory(app);
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn rebuild_tray_menus(app: &AppHandle) -> Result<(), String> {
+    if let Ok(mut guard) = TRAY_MEM.lock() {
+        guard.clear();
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let menu = build_tray_menu(app).map_err(|error| error.to_string())?;
+        tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+    }
+    sysmon::refresh_tray_memory(app);
+    Ok(())
+}
 
 /// 菜单里那两行写什么。只读本地账号文件，不发任何请求。
 #[cfg(target_os = "macos")]
@@ -2220,11 +2285,47 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let separator2 = PredefinedMenuItem::separator(app)?;
 
     if let Ok(mut guard) = TRAY_OVERVIEW.lock() {
-        // 同一位置反复建菜单时先摘掉旧项，免得越积越多
-        if guard.len() >= 2 {
-            guard.remove(0);
-        }
         guard.push((overview_item.clone(), overview_note.clone()));
+    }
+
+    let show_memory = sysmon::selected().contains(&sysmon::ITEM_MEM);
+    if show_memory {
+        let header = MenuItem::with_id(app, "mem-header", "内存占用 读取中…", false, None::<&str>)?;
+        let mut rows = Vec::with_capacity(sysmon::TOP_MEM_PROCESSES);
+        for index in 0..sysmon::TOP_MEM_PROCESSES {
+            rows.push(MenuItem::with_id(
+                app,
+                format!("mem-row-{index}"),
+                "—",
+                false,
+                None::<&str>,
+            )?);
+        }
+        let mut group = Vec::with_capacity(rows.len() + 1);
+        group.push(header.clone());
+        group.extend(rows.iter().cloned());
+        if let Ok(mut guard) = TRAY_MEM.lock() {
+            guard.push(group);
+        }
+
+        let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![
+            &overview_item,
+            &overview_note,
+            &separator,
+            &header,
+        ];
+        for row in &rows {
+            items.push(row);
+        }
+        items.extend([
+            &separator2 as &dyn IsMenuItem<tauri::Wry>,
+            &show_item,
+            &checkin_item,
+        ]);
+        let separator3 = PredefinedMenuItem::separator(app)?;
+        items.push(&separator3);
+        items.push(&quit_item);
+        return Menu::with_items(app, &items);
     }
 
     Menu::with_items(
@@ -2263,6 +2364,38 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     if let Ok(mut guard) = TRAY_METRICS.lock() {
         *guard = Some((info_item.clone(), net_item.clone()));
+    }
+
+    let show_memory = sysmon::selected().contains(&sysmon::ITEM_MEM);
+    if show_memory {
+        let header = MenuItem::with_id(app, "mem-header", "内存占用 读取中…", false, None::<&str>)?;
+        let mut rows = Vec::with_capacity(sysmon::TOP_MEM_PROCESSES);
+        for index in 0..sysmon::TOP_MEM_PROCESSES {
+            rows.push(MenuItem::with_id(
+                app,
+                format!("mem-row-{index}"),
+                "—",
+                false,
+                None::<&str>,
+            )?);
+        }
+        let mut group = Vec::with_capacity(rows.len() + 1);
+        group.push(header.clone());
+        group.extend(rows.iter().cloned());
+        if let Ok(mut guard) = TRAY_MEM.lock() {
+            guard.push(group);
+        }
+
+        let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![&info_item, &net_item, &separator, &header];
+        for row in &rows {
+            items.push(row);
+        }
+        items.push(&separator2);
+        items.extend([&show_item as &dyn IsMenuItem<tauri::Wry>, &checkin_item]);
+        let separator3 = PredefinedMenuItem::separator(app)?;
+        items.push(&separator3);
+        items.push(&quit_item);
+        return Menu::with_items(app, &items);
     }
 
     Menu::with_items(

@@ -4,6 +4,7 @@
 //! `netstat` 大约 5~10 ms，叠起来比读几个内核计数器贵一个数量级。
 //! 唯一例外是内存：`localai` 里已经有一套 `host_statistics64` 的实现，直接复用。
 
+use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -155,6 +156,174 @@ pub fn swap() -> Option<(u64, u64)> {
         .saturating_sub(status.ullAvailPhys)
         .min(total);
     Some((total, total.saturating_sub(free)))
+}
+
+// ---------------------------------------------------------------------------
+// 内存占用明细（菜单里列 TOP N 进程）
+// ---------------------------------------------------------------------------
+
+/// 菜单里最多列几个进程。再多就把菜单撑长，盖住下面的操作项。
+pub const TOP_MEM_PROCESSES: usize = 5;
+
+/// 进程名过长时截断，避免一条菜单项宽出屏幕；按字符截，不会切坏中文。
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// 由进程可执行文件路径得到展示名。
+///
+/// macOS 的 `.app/Contents/...` 里连 helper 一大串：都归到 `.app` 的包名，
+/// 这样同一个应用的主进程和渲染/网络 helper 会合并成一行，不会占满前五。
+fn display_name(path: &str) -> String {
+    let path = path.trim();
+    if let Some(index) = path.find(".app/") {
+        let before = &path[..index];
+        if let Some(name) = before.rsplit('/').next() {
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    let base = path.rsplit('/').next().unwrap_or(path).trim();
+    base.strip_suffix(".app").unwrap_or(base).to_string()
+}
+
+/// 解析 `ps -axo rss=,comm=` 的输出（rss 单位 KiB）。
+fn parse_ps_output(text: &str) -> Vec<(String, u64)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((rss, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(rss) = rss.trim().parse::<u64>() else {
+            continue;
+        };
+        let name = display_name(rest.trim());
+        if name.is_empty() {
+            continue;
+        }
+        rows.push((name, rss.saturating_mul(1024)));
+    }
+    rows
+}
+
+/// 解析 Windows `tasklist /FO CSV /NH` 的输出。
+///
+/// 每行形如 `"chrome.exe","1234","Console","1","123,456 K"`；内存列带千分位
+/// 逗号和 K 后缀，需要拆开再换算成字节。
+fn parse_tasklist_output(text: &str) -> Vec<(String, u64)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_matches('"');
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split("\",\"").collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let name = parts[0].trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mem = parts[4].trim().trim_matches('"').trim();
+        let digits: String = mem.chars().filter(|ch| ch.is_ascii_digit()).collect();
+        let Ok(value) = digits.parse::<u64>() else {
+            continue;
+        };
+        rows.push((name.to_string(), value.saturating_mul(1024)));
+    }
+    rows
+}
+
+/// 同名进程合并后按内存降序排列，取前 `limit` 个。
+fn top_processes(rows: Vec<(String, u64)>, limit: usize) -> Vec<(String, u64)> {
+    let mut merged: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (name, bytes) in rows {
+        let entry = merged.entry(name).or_insert(0);
+        *entry = entry.saturating_add(bytes);
+    }
+    let mut list: Vec<(String, u64)> = merged.into_iter().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list.truncate(limit);
+    list
+}
+
+#[cfg(target_os = "macos")]
+fn platform_processes() -> Vec<(String, u64)> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "rss=,comm="])
+        .output();
+    match output {
+        Ok(result) if result.status.success() => {
+            parse_ps_output(&String::from_utf8_lossy(&result.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn platform_processes() -> Vec<(String, u64)> {
+    let output = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output();
+    match output {
+        Ok(result) if result.status.success() => {
+            parse_tasklist_output(&String::from_utf8_lossy(&result.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_processes() -> Vec<(String, u64)> {
+    Vec::new()
+}
+
+/// 当前内存占用最高的几个进程（已合并同名进程）。
+pub fn memory_processes(limit: usize) -> Vec<(String, u64)> {
+    top_processes(platform_processes(), limit)
+}
+
+/// 把字节数写成菜单栏短文案：≥1G 用 `21.4G`，否则用 `512M`。
+fn human_size(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1}G", value / GB)
+    } else if value >= MB {
+        format!("{:.0}M", value / MB)
+    } else {
+        format!("{:.0}K", value / 1024.0)
+    }
+}
+
+/// 菜单里「内存占用」那一组的文案：标题行 + 进程行。
+pub fn memory_menu_lines() -> (String, Vec<String>) {
+    let memory = crate::localai::read_memory();
+    let total = memory.get("total").and_then(Value::as_u64);
+    let used = memory.get("used").and_then(Value::as_u64);
+    let header = match (used, total) {
+        (Some(used), Some(total)) if total > 0 => {
+            format!("内存占用 {} / {}", human_size(used), human_size(total))
+        }
+        _ => "内存占用".to_string(),
+    };
+    let rows = memory_processes(TOP_MEM_PROCESSES)
+        .into_iter()
+        .map(|(name, bytes)| format!("{}  {}", truncate_chars(&name, 22), human_size(bytes)))
+        .collect();
+    (header, rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +706,8 @@ pub fn spawn(app: AppHandle) {
         let mut previous_at = Instant::now();
         let mut last_net = String::new();
         let mut last_info = String::new();
+        let mut last_mem: Option<(String, Vec<String>)> = None;
+        let mut mem_sampled_at: Option<Instant> = None;
         let mut first = true;
 
         loop {
@@ -598,8 +769,41 @@ pub fn spawn(app: AppHandle) {
                 last_net = net;
                 last_info = info;
             }
+
+            // 内存占用明细：起 `ps` 比读内核计数贵，没勾内存监控就不采；
+            // 勾着也最多 2 秒一次，菜单里的数字不需要逐秒跳。
+            if !selected().contains(&ITEM_MEM) {
+                last_mem = None;
+                mem_sampled_at = None;
+            } else if mem_sampled_at
+                .map(|at| tick_at.duration_since(at).as_secs_f64() >= 2.0)
+                .unwrap_or(true)
+            {
+                mem_sampled_at = Some(tick_at);
+                let lines = memory_menu_lines();
+                if last_mem.as_ref() != Some(&lines) {
+                    let handle = app.clone();
+                    let (header, rows) = lines.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        crate::tray_mem_refresh(&handle, &header, &rows);
+                    });
+                    last_mem = Some(lines);
+                }
+            }
         }
     });
+}
+
+/// 勾选变化后立刻刷一次内存明细，不用等下一个 2 秒周期。
+pub fn refresh_tray_memory(app: &AppHandle) {
+    if !selected().contains(&ITEM_MEM) {
+        return;
+    }
+    let handle = app.clone();
+    let (header, rows) = memory_menu_lines();
+    // `tray_mem_refresh` 内部走菜单项 set_text，本身会切回主线程；
+    // 这里直接调即可，不必再包一层 run_on_main_thread。
+    crate::tray_mem_refresh(&handle, &header, &rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -786,5 +990,69 @@ mod tests {
         assert_eq!(net_title(&sample), "↓1.0M\n↑300.0K");
         // 只勾网速时主图标上不留文字，只剩图标本身当入口
         assert_eq!(info_title(&sample), "");
+    }
+
+    #[test]
+    fn display_name_collapses_app_helpers_to_bundle_name() {
+        assert_eq!(
+            display_name("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper (Renderer)"),
+            "Google Chrome"
+        );
+        assert_eq!(display_name("/usr/bin/node"), "node");
+        assert_eq!(display_name("kernel_task"), "kernel_task");
+        assert_eq!(display_name("/Applications/WeChat.app"), "WeChat");
+    }
+
+    #[test]
+    fn parse_ps_output_reads_rss_and_skips_junk() {
+        let text = " 204800 /Applications/WeChat.app/Contents/MacOS/WeChat\n\
+                       102400 /Applications/WeChat.app/Contents/Frameworks/WeChat Helper.app/Contents/MacOS/WeChat Helper\n\
+                       51200 /usr/bin/node\n\
+                       not a valid line\n";
+        let rows = parse_ps_output(text);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], ("WeChat".to_string(), 204800 * 1024));
+        assert_eq!(rows[1], ("WeChat".to_string(), 102400 * 1024));
+        assert_eq!(rows[2], ("node".to_string(), 51200 * 1024));
+    }
+
+    #[test]
+    fn parse_tasklist_output_reads_memory_column() {
+        let text = "\"chrome.exe\",\"1234\",\"Console\",\"1\",\"1,234,560 K\"\n\
+                    \"node.exe\",\"5678\",\"Console\",\"1\",\"51,200 K\"\n\
+                    bad line\n";
+        let rows = parse_tasklist_output(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("chrome.exe".to_string(), 1_234_560 * 1024));
+        assert_eq!(rows[1], ("node.exe".to_string(), 51_200 * 1024));
+    }
+
+    #[test]
+    fn top_processes_merges_names_and_sorts_desc() {
+        let rows = vec![
+            ("WeChat".to_string(), 100),
+            ("node".to_string(), 900),
+            ("WeChat".to_string(), 800),
+            ("Chrome".to_string(), 500),
+        ];
+        let top = top_processes(rows, 2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0], ("WeChat".to_string(), 900));
+        assert_eq!(top[1], ("node".to_string(), 900));
+    }
+
+    #[test]
+    fn human_size_switches_units() {
+        assert_eq!(human_size(0), "0K");
+        assert_eq!(human_size(1536 * 1024), "2M");
+        assert_eq!(human_size(1536 * 1024 * 1024), "1.5G");
+    }
+
+    #[test]
+    fn memory_menu_lines_has_header_and_top_rows() {
+        let (header, rows) = memory_menu_lines();
+        assert!(header.starts_with("内存占用"), "实际 {header}");
+        assert!(!rows.is_empty(), "至少应有几个进程");
+        assert!(rows.len() <= TOP_MEM_PROCESSES);
     }
 }
