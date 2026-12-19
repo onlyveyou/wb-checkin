@@ -7,6 +7,16 @@
 
 ## [未发布]
 
+## [1.10.1] - 2026-12-19
+
+### 新增
+
+### 变更
+
+### 修复
+
+- 修正控制台模型清单的解析：以前把模型市场的 `uniqueId`（`modelservice-...`）当成模型 id 写进 WorkBuddy，实际调用参数是 `name`（如 `deepseek-v4.1-flash-1214`）；改用模型市场公开清单（`/api/v1/model-service/public/page-list`），只列 Token Plan for Agent（`BY_CREDIT`）可扣 Credit 且输出为文本的模型，不再混入图像 / 语音 / 仅按量付费的模型
+
 ## [1.10.0] - 2026-12-19
 
 ### 新增

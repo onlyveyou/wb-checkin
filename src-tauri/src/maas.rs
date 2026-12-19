@@ -18,7 +18,8 @@
 //!                                                          monthlyConsumedCredit / activePackages / nearestExpire*
 //!   GET /api/v1/tenants/{tenantId}/credit/plan/packages  → 套餐包列表数组
 //!   GET /api/v1/referral/summary                         → referralCode / inviteUrl / invitedCount / earnedCredit / recentRecords
-//!   GET /api/v1/coding-plan/models                       → Token Plan 可用模型清单（降级失败时用内置文档快照）
+//!   GET /api/v1/model-service/public/page-list            → 模型市场公开清单（含 buyTypes / typeList / tagList；
+//!                                                          取 BY_CREDIT 且输出为文本的模型，降级失败时用内置文档快照）
 //!
 //! 响应外层统一 `{ success, errorMsg, errorCode, data }`；`success !== false` 时取 `data`。
 
@@ -496,22 +497,44 @@ fn is_chat_model(id: &str) -> bool {
     !EXCLUDED.iter().any(|word| lower.contains(word))
 }
 
-/// 解析 `/api/v1/coding-plan/models`：可能是数组，也可能包在 `{models|list|items|records}` 里。
+/// 解析模型市场公开清单 `/api/v1/model-service/public/page-list`（兼容裸数组、
+/// `{items}` 和 `{data:{items}}` 包络）。返回给前端的是归一化后的
+/// `{id, name, provider}`：
+/// - `id` 取 `name`（真正的调用参数，如 `deepseek-v4.1-flash-1214`；`uniqueId`
+///   只是模型市场主键 `modelservice-...`，不能当 model 用）；
+/// - 只保留 `buyTypes` 含 `BY_CREDIT`（Token Plan for Agent 的 Credit 能扣）的模型；
+/// - 只保留输出为文本的模型（看 `tagList.OUTPUT_TYPE`，再看 `typeList`）。
 fn live_models_of(value: &Value) -> Vec<Value> {
     let list = value
         .as_array()
         .or_else(|| {
-            ["models", "list", "items", "records"]
+            ["items", "models", "list", "records"]
                 .iter()
                 .find_map(|key| value.get(*key).and_then(Value::as_array))
+        })
+        .or_else(|| value.get("data").and_then(Value::as_array))
+        .or_else(|| {
+            value.get("data").and_then(|data| {
+                ["items", "models", "list", "records"]
+                    .iter()
+                    .find_map(|key| data.get(*key).and_then(Value::as_array))
+            })
         })
         .cloned()
         .unwrap_or_default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for item in list.iter().filter(|item| item.is_object()) {
-        let id = first_str(item, &["uniqueId", "modelId", "model", "id", "name"]);
+        let id = first_str(item, &["name", "model", "modelId", "id", "uniqueId"]);
         if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(buy_types) = item.get("buyTypes").and_then(Value::as_array) {
+            if !buy_types.iter().any(|kind| kind.as_str() == Some("BY_CREDIT")) {
+                continue;
+            }
+        }
+        if !live_item_is_chat(item, &id) {
             continue;
         }
         let name = first_str(item, &["displayName", "name"]);
@@ -522,6 +545,31 @@ fn live_models_of(value: &Value) -> Vec<Value> {
         }));
     }
     out
+}
+
+/// 模型市场条目能不能当对话模型用：优先看 `tagList` 里的 OUTPUT_TYPE
+/// （TEXT / IMAGE / ...），没有再看 `typeList`，最后退回按名字排除。
+fn live_item_is_chat(item: &Value, id: &str) -> bool {
+    if let Some(tags) = item.get("tagList").and_then(Value::as_array) {
+        let outputs: Vec<&str> = tags
+            .iter()
+            .filter(|tag| tag.get("type").and_then(Value::as_str) == Some("OUTPUT_TYPE"))
+            .filter_map(|tag| tag.get("key").and_then(Value::as_str))
+            .collect();
+        if !outputs.is_empty() {
+            return outputs.contains(&"TEXT") && !outputs.iter().any(|key| *key != "TEXT");
+        }
+    }
+    if let Some(types) = item.get("typeList").and_then(Value::as_array) {
+        let has_type = |wanted: &str| types.iter().any(|kind| kind.as_str() == Some(wanted));
+        if has_type("IMAGE_GENERATE") || has_type("VIDEO_GENERATE") || has_type("AUDIO_GENERATE") {
+            return false;
+        }
+        if has_type("TEXT_GENERATE") || has_type("CODE_GENERATE") || has_type("VISUAL_UNDERSTANDING") {
+            return true;
+        }
+    }
+    is_chat_model(id)
 }
 
 fn model_view(
@@ -900,7 +948,12 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
     };
 
     // 模型清单只是锦上添花：拿不到就退回内置的文档快照，不影响额度与邀请。
-    let models = match get_with_cookie(&account.cookies, "/api/v1/coding-plan/models").await {
+    let models = match get_with_cookie(
+        &account.cookies,
+        "/api/v1/model-service/public/page-list?page=1&pageSize=1000&includeGrantInvocationModels=true",
+    )
+    .await
+    {
         Ok(value) => live_models_of(&value),
         Err(ApiError::Unauthorized) => {
             warnings.push("模型清单读取失败：登录态无权限".to_string());
@@ -1288,22 +1341,65 @@ mod tests {
     }
 
     #[test]
-    fn live_models_accept_array_or_wrapped_and_skip_non_chat() {
-        let items = json!([
-            { "uniqueId": "qwen3.7-plus", "name": "qwen3.7-plus", "provider": "QWEN" },
-            { "uniqueId": "qwen3.7-plus", "name": "重复的" },
-            { "uniqueId": "text-embedding-v4", "name": "embedding" },
-            { "name": "缺 id" }
-        ]);
-        let from_array = live_models_of(&items);
-        // 这里只做去重与字段归一；非对话模型的过滤在 catalog_view 里按 is_chat_model 做。
-        assert_eq!(from_array.len(), 3);
-        assert_eq!(from_array[0]["id"], "qwen3.7-plus");
-        assert_eq!(from_array[0]["provider"], "QWEN");
+    fn live_models_use_callable_name_and_keep_only_credit_chat_models() {
+        let text_tag = json!([{ "type": "OUTPUT_TYPE", "key": "TEXT", "value": "文本" }]);
+        let image_tag = json!([{ "type": "OUTPUT_TYPE", "key": "IMAGE", "value": "图像" }]);
+        let items = json!({
+            "items": [
+                {
+                    "uniqueId": "modelservice-1797306432695001537",
+                    "name": "deepseek-v4.1-flash-1214",
+                    "displayName": "DeepSeek-V4.1-Flash-1214",
+                    "provider": "DeepSeek",
+                    "buyTypes": ["BY_AMOUNT", "BY_CREDIT"],
+                    "typeList": ["VISUAL_UNDERSTANDING", "TEXT_GENERATE", "CODE_GENERATE"],
+                    "tagList": text_tag
+                },
+                {
+                    "uniqueId": "modelservice-image",
+                    "name": "minimax-h3-image",
+                    "displayName": "MiniMax-H3-Image",
+                    "provider": "MiniMax",
+                    "buyTypes": ["BY_AMOUNT", "BY_CREDIT"],
+                    "typeList": ["VISUAL_UNDERSTANDING", "IMAGE_GENERATE"],
+                    "tagList": image_tag
+                },
+                {
+                    "uniqueId": "modelservice-payg-only",
+                    "name": "qwen-long",
+                    "displayName": "Qwen Long",
+                    "provider": "Qwen",
+                    "buyTypes": ["BY_AMOUNT"],
+                    "typeList": ["TEXT_GENERATE"],
+                    "tagList": text_tag
+                },
+                {
+                    "uniqueId": "modelservice-embedding",
+                    "name": "text-embedding-v4",
+                    "displayName": "Embedding",
+                    "provider": "Qwen",
+                    "buyTypes": ["BY_CREDIT"],
+                    "typeList": ["EMBEDDING"],
+                    "tagList": []
+                }
+            ],
+            "total": 4
+        });
+        let out = live_models_of(&items);
+        assert_eq!(out.len(), 1);
+        // 写进 models.json 的必须是 name（调用参数），不是 modelservice-... 主键。
+        assert_eq!(out[0]["id"], "deepseek-v4.1-flash-1214");
+        assert_eq!(out[0]["name"], "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(out[0]["provider"], "DeepSeek");
 
-        let wrapped = live_models_of(&json!({ "models": [{ "uniqueId": "glm-5.4", "displayName": "GLM-5.4" }] }));
-        assert_eq!(wrapped.len(), 1);
-        assert_eq!(wrapped[0]["name"], "GLM-5.4");
+        // 裸数组（旧结构，没有 buyTypes/tagList）也能解析，按名字排除非对话模型。
+        let arr = live_models_of(&json!([
+            { "uniqueId": "a", "name": "glm-5.4", "displayName": "GLM 5.4", "provider": "Zhipu" },
+            { "uniqueId": "b", "name": "qwen-image-2.0", "displayName": "Qwen-Image" }
+        ]));
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "glm-5.4");
+        assert_eq!(arr[0]["name"], "GLM 5.4");
         assert!(live_models_of(&json!({})).is_empty());
     }
 

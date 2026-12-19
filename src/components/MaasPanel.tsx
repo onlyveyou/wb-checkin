@@ -807,8 +807,9 @@ export default function MaasPanel({
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="row-label">一键配置到 WorkBuddy</div>
                 <div className="row-hint">
-                  把清单里的 {models.length} 个对话模型都用当前账号保存的 API Key 写进 WorkBuddy 的模型列表
-                  （id 形如 maas/模型名，端点 maas-api.antdigital.com/v1）。重启 WorkBuddy 后可见。
+                  把清单里的 {models.length} 个 Token Plan for Agent 可用对话模型都用当前账号保存的 API Key
+                  写进 WorkBuddy 的模型列表（id 形如 maas/模型名，端点 maas-api.antdigital.com/v1）。
+                  重启 WorkBuddy 后可见。
                 </div>
               </div>
               <button
@@ -868,7 +869,8 @@ export default function MaasPanel({
             })}
             <div className="row">
               <div className="row-hint" style={{ maxWidth: "none" }}>
-                倍率来自官网文档《Token Plan for Agent》的「文本与代码模型消耗倍率」（以 qwen3.7-plus = 1x 为基准，
+                清单来自控制台模型市场：只列 buyTypes 含 Token Plan for Agent（BY_CREDIT）且输出为文本的模型；
+                读不到时退回内置的文档快照。倍率来自官网文档《Token Plan for Agent》的「文本与代码模型消耗倍率」（以 qwen3.7-plus = 1x 为基准，
                 2026-12 快照）；它只用于估算同类任务的相对消耗，实际扣减以账单记录为准。
               </div>
             </div>
