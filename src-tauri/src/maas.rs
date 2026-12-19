@@ -26,6 +26,7 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -40,7 +41,7 @@ pub const CHAT_URL: &str = "https://maas-api.antdigital.com/v1/chat/completions"
 const OWNER: &str = "maas";
 const VENDOR: &str = "MaaS";
 /// 应用内登录窗口的 label（不带进 capabilities.windows，避免远程页面拥有 IPC 权限）。
-const LOGIN_WINDOW: &str = "maas-login";
+pub const LOGIN_WINDOW: &str = "maas-login";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 
 // ---------------------------------------------------------------------------
@@ -874,8 +875,13 @@ fn client() -> &'static reqwest::Client {
 }
 
 async fn get_with_cookie(cookies: &str, path: &str) -> Result<Value, ApiError> {
+    get_with_cookie_timeout(cookies, path, Duration::from_secs(25)).await
+}
+
+async fn get_with_cookie_timeout(cookies: &str, path: &str, timeout: Duration) -> Result<Value, ApiError> {
     let response = client()
         .get(format!("{BASE}{path}"))
+        .timeout(timeout)
         .header("Cookie", cookies)
         .header("Accept", "application/json, text/plain, */*")
         .header("Accept-Language", "zh-CN")
@@ -887,7 +893,10 @@ async fn get_with_cookie(cookies: &str, path: &str) -> Result<Value, ApiError> {
         .map_err(|error| ApiError::Failed(format!("网络请求失败：{error}")))?;
 
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| ApiError::Failed(format!("读取响应失败（HTTP {status}）：{error}")))?;
     let value: Value = match serde_json::from_str(&text) {
         Ok(parsed) => parsed,
         Err(_) => {
@@ -915,18 +924,22 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
     };
     let tenant_segment = encode_segment(tenant);
 
-    // 额度总览是主数据：失败（尤其是登录态失效）直接往上抛。
-    let overview_value =
-        get_with_cookie(&account.cookies, &format!("/api/v1/tenants/{tenant_segment}/credit/plan/overview"))
-            .await?;
     let mut warnings: Vec<String> = Vec::new();
+    let overview_path = format!("/api/v1/tenants/{tenant_segment}/credit/plan/overview");
+    let packages_path = format!("/api/v1/tenants/{tenant_segment}/credit/plan/packages");
 
-    let packages = match get_with_cookie(
-        &account.cookies,
-        &format!("/api/v1/tenants/{tenant_segment}/credit/plan/packages"),
-    )
-    .await
-    {
+    // 四个接口并发跑：模型市场清单偶发慢响应，不能让它拖住额度总览。
+    let (overview_result, packages_result, referral_result, models_result) = tokio::join!(
+        get_with_cookie(&account.cookies, &overview_path),
+        get_with_cookie(&account.cookies, &packages_path),
+        get_with_cookie(&account.cookies, "/api/v1/referral/summary"),
+        fetch_live_models(&account.cookies),
+    );
+
+    // 额度总览是主数据：失败（尤其是登录态失效）直接往上抛。
+    let overview_value = overview_result?;
+
+    let packages = match packages_result {
         Ok(value) => packages_of(&value),
         Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
         Err(ApiError::Failed(message)) => {
@@ -935,7 +948,7 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
         }
     };
 
-    let referral = match get_with_cookie(&account.cookies, "/api/v1/referral/summary").await {
+    let referral = match referral_result {
         Ok(value) => referral_of(&value),
         Err(ApiError::Unauthorized) => {
             warnings.push("邀请信息读取失败：登录态无权限".to_string());
@@ -947,19 +960,10 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
         }
     };
 
-    // 模型清单只是锦上添花：拿不到就退回内置的文档快照，不影响额度与邀请。
-    let models = match get_with_cookie(
-        &account.cookies,
-        "/api/v1/model-service/public/page-list?page=1&pageSize=1000&includeGrantInvocationModels=true",
-    )
-    .await
-    {
-        Ok(value) => live_models_of(&value),
-        Err(ApiError::Unauthorized) => {
-            warnings.push("模型清单读取失败：登录态无权限".to_string());
-            Vec::new()
-        }
-        Err(ApiError::Failed(message)) => {
+    // 模型清单只是锦上添花：拿不到就退回内置的文档快照（或上一次成功的清单），不影响额度与邀请。
+    let models = match models_result {
+        Ok(models) => models,
+        Err(message) => {
             warnings.push(format!("模型清单读取失败：{message}"));
             Vec::new()
         }
@@ -973,6 +977,22 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
         "models": models,
         "warnings": warnings,
     }))
+}
+
+/// 拉模型市场的公开清单。
+/// 这个接口偶发「headers 已回 200、响应体却迟迟不来」（实测约一半请求会这样卡到超时），
+/// 所以每次请求只等 6 秒、失败重试 4 次；全失败返回错误字符串，由调用方降级。
+async fn fetch_live_models(cookies: &str) -> Result<Vec<Value>, String> {
+    const PATH: &str = "/api/v1/model-service/public/page-list?page=1&pageSize=1000&includeGrantInvocationModels=true";
+    let mut last_error = String::new();
+    for _ in 0..4 {
+        match get_with_cookie_timeout(cookies, PATH, Duration::from_secs(6)).await {
+            Ok(value) => return Ok(live_models_of(&value)),
+            Err(ApiError::Unauthorized) => return Err("登录态无权限".to_string()),
+            Err(ApiError::Failed(message)) => last_error = message,
+        }
+    }
+    Err(last_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -996,7 +1016,26 @@ pub async fn refresh(account_id: Option<&str>) -> Value {
     let outcome = fetch_snapshot(&account).await;
     let now = crate::paths::now_ms();
     match outcome {
-        Ok(snapshot) => {
+        Ok(mut snapshot) => {
+            // 模型清单拉取失败时沿用上一次成功的清单，别把模型区清空退回文档快照。
+            let fresh_empty = snapshot
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|list| list.is_empty())
+                .unwrap_or(true);
+            if fresh_empty {
+                let previous = store
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == target)
+                    .and_then(|a| a.snapshot.as_ref())
+                    .and_then(|old| old.get("models"))
+                    .filter(|old| old.as_array().map(|list| !list.is_empty()).unwrap_or(false))
+                    .cloned();
+                if let Some(previous) = previous {
+                    snapshot["models"] = previous;
+                }
+            }
             if let Some(slot) = store.accounts.iter_mut().find(|a| a.id == target) {
                 slot.snapshot = Some(snapshot);
                 slot.status = "ok".into();
@@ -1072,9 +1111,14 @@ pub fn remove_account(account_id: &str) -> Value {
 // 登录（应用内 WebView）
 // ---------------------------------------------------------------------------
 
+/// 用户刚登录完就把登录窗口关掉时置真：`poll_login` 下一轮会按「已登录」而不是
+/// 「已取消」返回，避免用户顺手关窗后界面提示「未保存账号」。
+static LOGIN_SAVED_ON_CLOSE: AtomicBool = AtomicBool::new(false);
+
 /// 打开应用内登录窗口，打开控制台的 Token Plan for Agent 页面。
 /// 未登录时控制台 SPA 会自己跳到蚂蚁云 SSO 登录页。
 pub fn open_login(app: &AppHandle) -> Result<Value, String> {
+    LOGIN_SAVED_ON_CLOSE.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(LOGIN_WINDOW) {
         // destroy 而不是 close：close 会走 CloseRequested，窗口可能只是被隐藏，
         // 同 label 再次创建也会失败。
@@ -1113,39 +1157,12 @@ fn cookie_header_of(cookies: &[tauri::webview::Cookie<'static>]) -> String {
         .join("; ")
 }
 
-/// 轮询一次登录窗口：还是未登录就 pending；userInfo 成功就保存账号、关窗并拉一次数据。
-pub async fn poll_login(app: &AppHandle) -> Value {
-    let Some(window) = app.get_webview_window(LOGIN_WINDOW) else {
-        return json!({ "done": true, "status": "cancelled" });
-    };
-    // 窗口被隐藏（旧版关窗只是 hide）也算用户放弃：销毁后回 cancelled，
-    // 否则残留的登录页 cookie 会让轮询永远停在 pending。
-    if window.is_visible().ok() == Some(false) {
-        let _ = window.destroy();
-        return json!({ "done": true, "status": "cancelled" });
-    }
-
-    let cookies = match window.cookies() {
-        Ok(list) => cookie_header_of(&list),
-        Err(_) => String::new(),
-    };
-    if cookies.is_empty() {
-        return json!({ "done": false, "status": "pending" });
-    }
-
-    let user_info = match get_with_cookie(&cookies, "/onexapi/common/spi/userInfo").await {
-        Ok(value) => value,
-        Err(ApiError::Unauthorized) => return json!({ "done": false, "status": "pending" }),
-        // 网络抖动之类的失败不判死，下一次轮询再试。
-        Err(ApiError::Failed(message)) => {
-            return json!({ "done": false, "status": "pending", "message": message })
-        }
-    };
-
-    let (uid, tenant_id, name, login_name, email) = identity_of(&user_info);
+/// 把 userInfo 与 cookie 写进账号 store（新增或更新），并把该账号设为当前账号。
+fn persist_login(user_info: &Value, cookies: String) -> Result<String, String> {
+    let (uid, tenant_id, name, login_name, email) = identity_of(user_info);
     let id = if uid.is_empty() { tenant_id.clone() } else { uid.clone() };
     if id.is_empty() {
-        return json!({ "done": false, "status": "pending", "message": "userInfo 缺少账号标识" });
+        return Err("userInfo 缺少账号标识".to_string());
     }
 
     let mut store = load_store();
@@ -1187,14 +1204,78 @@ pub async fn poll_login(app: &AppHandle) -> Value {
         }
     }
     store.active = id.clone();
-    if let Err(error) = save_store(&store) {
+    save_store(&store)?;
+    Ok(id)
+}
+
+/// 用户手动关闭登录窗口时的最后一搏：读窗口里现成的 cookie 再查一次 userInfo，
+/// 已登录就照样保存账号；无论成败随后销毁窗口。
+/// 否则「登录完顺手点红叉」会赶在下一次轮询之前把窗口关掉，账号就丢了。
+pub async fn finish_login_on_close(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(LOGIN_WINDOW) else {
+        return;
+    };
+    let cookies = window
+        .cookies()
+        .map(|list| cookie_header_of(&list))
+        .unwrap_or_default();
+    if !cookies.is_empty() {
+        if let Ok(user_info) =
+            get_with_cookie_timeout(&cookies, "/onexapi/common/spi/userInfo", Duration::from_secs(6)).await
+        {
+            if persist_login(&user_info, cookies).is_ok() {
+                LOGIN_SAVED_ON_CLOSE.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let _ = window.destroy();
+}
+
+/// 轮询一次登录窗口：还是未登录就 pending；userInfo 成功就保存账号、关窗并返回最新 state。
+pub async fn poll_login(app: &AppHandle) -> Value {
+    let Some(window) = app.get_webview_window(LOGIN_WINDOW) else {
+        // 窗口没了：如果是在关闭前最后一次捕获里保存成功的，按已登录返回。
+        if LOGIN_SAVED_ON_CLOSE.swap(false, Ordering::SeqCst) {
+            return json!({ "done": true, "status": "ok", "state": state_of(&load_store()) });
+        }
+        return json!({ "done": true, "status": "cancelled" });
+    };
+    // 窗口被隐藏（旧版关窗只是 hide）也算用户放弃：销毁后回 cancelled，
+    // 否则残留的登录页 cookie 会让轮询永远停在 pending。
+    if window.is_visible().ok() == Some(false) {
+        let _ = window.destroy();
+        return json!({ "done": true, "status": "cancelled" });
+    }
+
+    let cookies = match window.cookies() {
+        Ok(list) => cookie_header_of(&list),
+        Err(_) => String::new(),
+    };
+    if cookies.is_empty() {
+        return json!({ "done": false, "status": "pending" });
+    }
+
+    let user_info = match get_with_cookie(&cookies, "/onexapi/common/spi/userInfo").await {
+        Ok(value) => value,
+        Err(ApiError::Unauthorized) => return json!({ "done": false, "status": "pending" }),
+        // 网络抖动之类的失败不判死，下一次轮询再试。
+        Err(ApiError::Failed(message)) => {
+            return json!({ "done": false, "status": "pending", "message": message })
+        }
+    };
+
+    if let Err(error) = persist_login(&user_info, cookies) {
+        if error.starts_with("userInfo 缺少账号标识") {
+            return json!({ "done": false, "status": "pending", "message": error });
+        }
         return json!({ "done": true, "status": "error", "error": error });
     }
     let _ = window.destroy();
 
-    // 登录成功先把账号交回去；首次拉数据失败不影响「已登录」这一步，面板里可手动刷新。
-    let next = refresh(Some(&id)).await;
-    json!({ "done": true, "status": "ok", "state": next })
+    // 登录成功立刻把「已保存账号」的状态交回界面，不在这里等额度/模型接口：
+    // 那些请求一慢，关掉登录窗后要等半分钟面板才动，看起来就像没刷新。
+    // 额度与模型清单由前端拿到账号后紧接着静默刷新。
+    json!({ "done": true, "status": "ok", "state": state_of(&load_store()) })
 }
 
 #[cfg(test)]

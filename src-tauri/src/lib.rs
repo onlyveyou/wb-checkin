@@ -2547,6 +2547,15 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            // 用户手动关蚂蚁数科登录窗：别立刻销毁，先拿窗口里现成的 cookie 再查一次
+            // userInfo（登录完顺手关窗的情况很常见），已登录就照样保存账号，随后销毁窗口。
+            WindowEvent::CloseRequested { api, .. } if window.label() == maas::LOGIN_WINDOW => {
+                api.prevent_close();
+                let handle = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    maas::finish_login_on_close(&handle).await;
+                });
+            }
             // 面板失焦即收起：点面板以外的任何地方都该把它关掉。
             // 顺手记下时刻给 toggle_popover 去重，否则点托盘关不掉面板。
             WindowEvent::Focused(false) if window.label() == POPOVER_LABEL => {

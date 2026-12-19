@@ -198,6 +198,8 @@ export default function MaasPanel({
         if (result.status === "ok") {
           if (result.state) setState(result.state);
           setNotice("登录成功，账号已加入列表。");
+          // 账号已保存，额度与模型清单随后静默刷新，不阻塞账号先出现在列表里。
+          void refreshActive(result.state?.activeId || undefined, true);
         } else if (result.status === "cancelled") {
           setNotice("登录窗口已关闭，未保存账号。");
         } else {
@@ -215,7 +217,7 @@ export default function MaasPanel({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [login, onError]);
+  }, [login, onError, refreshActive]);
 
   async function startLogin() {
     setBusy("login");
