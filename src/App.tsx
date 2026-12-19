@@ -30,6 +30,7 @@ import DoubaoPanel from "./components/DoubaoPanel";
 import AntigravityPanel from "./components/AntigravityPanel";
 import LoomyPanel from "./components/LoomyPanel";
 import CroliPanel from "./components/CroliPanel";
+import MaasPanel from "./components/MaasPanel";
 import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
 import PermissionGuide from "./components/PermissionGuide";
@@ -158,6 +159,7 @@ type Tab =
   | "ferry"
   | "wbai"
   | "croli"
+  | "maas"
   | "freehub"
   | "orcaterm"
   | "doubao"
@@ -187,6 +189,7 @@ const NAV_GROUPS: {
       { key: "ferry", label: "OpenCode", hint: "借 opencode 的免费模型，需要 Node 22+" },
       { key: "wbai", label: "WorkBuddyAI", hint: "借 workbuddyAI 账号的额度，可多账号切换" },
       { key: "croli", label: "Croli", hint: "网页登录 Croli 账号，多账号切换与每日签到" },
+      { key: "maas", label: "蚂蚁 MaaS", hint: "登录蚂蚁数科账号看 Token Plan 用量与邀请（只读，不反代）" },
       { key: "freehub", label: "Any", hint: "接任意 OpenAI 兼容上游，需要本机网关" },
     ],
   },
@@ -199,6 +202,7 @@ const PAGE_TITLE: Record<string, string> = {
   ferry: "OpenCode",
   wbai: "WorkBuddyAI",
   croli: "Croli",
+  maas: "蚂蚁数科 MaaS",
   freehub: "Any",
   orcaterm: "OrcaTerm",
   doubao: "豆包",
@@ -988,6 +992,12 @@ export default function App() {
       } catch {
         /* 同上 */
       }
+      try {
+        const maas = await api.maasState();
+        if (alive) next.maas = (maas.accounts ?? []).length > 0;
+      } catch {
+        /* 同上 */
+      }
       if (alive) setNavEnabled(next);
       // 国内版客户端日志里出现新的 429（免费模型撞限）时，刷新一次上限面板 ——
       // 扫描本身只读新增字节，没撞限时几乎零成本；只有命中才多打一次用量接口。
@@ -1073,7 +1083,9 @@ export default function App() {
             ? "可多账号切换 · 借 workbuddyAI 账号的额度"
             : tab === "croli"
               ? "网页登录 · 多账号切换 · 每日签到"
-              : tab === "freehub"
+              : tab === "maas"
+                ? "只读 · Token Plan 用量、剩余与邀请信息"
+                : tab === "freehub"
               ? "需要本机网关 8901 · 接任意 OpenAI 兼容上游"
               : tab.startsWith("hub:")
                 ? "Any 单渠道 · 今日可用性与配置"
@@ -1256,6 +1268,8 @@ export default function App() {
           <WbaiPanel active={tab === "wbai"} onError={showError} />
         ) : tab === "croli" ? (
           <CroliPanel active={tab === "croli"} onError={showError} />
+        ) : tab === "maas" ? (
+          <MaasPanel active={tab === "maas"} onError={showError} />
         ) : tab === "ai" ? (
           <LocalAiPanel
             config={config.local_ai}

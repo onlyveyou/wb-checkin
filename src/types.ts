@@ -1304,3 +1304,86 @@ export interface ModelError {
   /** 去重窗口内重复出现的次数 */
   count: number;
 }
+
+// ---------------------------------------------------------------------------
+// 蚂蚁数科 MaaS（Token Plan for Agent，只读）
+// ---------------------------------------------------------------------------
+
+export interface MaasPackage {
+  instanceUniqueId: string;
+  packageCode: string;
+  packageName: string;
+  packageDisplayName: string;
+  totalCredit: number | null;
+  remainingCredit: number | null;
+  usedCredit: number | null;
+  effectiveTime: string;
+  expireTime: string;
+  status: string;
+  expireDays: number | null;
+  isCurrentDeducting?: boolean | null;
+  sourceType: string;
+}
+
+export interface MaasOverview {
+  totalCredit: number | null;
+  totalRemainingCredit: number | null;
+  totalConsumedCredit: number | null;
+  monthlyConsumedCredit: number | null;
+  nearestExpireDays: number | null;
+  nearestExpirePackageName: string;
+  activePackages: MaasPackage[];
+}
+
+export interface MaasReferralRecord {
+  friendIdMasked?: string;
+  bindChannel?: string;
+  bindTime?: string;
+  rewardedCredit?: number;
+  [key: string]: unknown;
+}
+
+export interface MaasReferral {
+  eligible: boolean;
+  referralCode: string;
+  inviteUrl: string;
+  invitedCount: number | null;
+  earnedCredit: number | null;
+  recentRecords: MaasReferralRecord[];
+}
+
+export interface MaasSnapshot {
+  fetchedAt: number;
+  overview: MaasOverview | null;
+  packages: MaasPackage[];
+  referral: MaasReferral | null;
+  warnings?: string[];
+}
+
+export interface MaasAccount {
+  id: string;
+  uid: string;
+  tenantId: string;
+  name: string;
+  loginName: string;
+  email: string;
+  active: boolean;
+  savedAt: number;
+  status: string;
+  error: string;
+  checkedAt: number;
+  snapshot: MaasSnapshot | null;
+}
+
+export interface MaasState {
+  accounts: MaasAccount[];
+  activeId: string;
+}
+
+export interface MaasLoginPoll {
+  done: boolean;
+  status: string;
+  error?: string;
+  message?: string;
+  state?: MaasState;
+}

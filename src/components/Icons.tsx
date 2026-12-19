@@ -28,7 +28,8 @@ type IconName =
   | "doubao"
   | "antigravity"
   | "loomy"
-  | "croli";
+  | "croli"
+  | "maas";
 
 const PATHS: Record<IconName, React.ReactNode> = {
   // 人形 + 对勾：账号签到
@@ -106,6 +107,14 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path d="M12 3.8 20.2 8.2 12 12.6 3.8 8.2Z" />
       <path d="m3.8 12.4 8.2 4.4 8.2-4.4" />
       <path d="m3.8 16.6 8.2 4.4 8.2-4.4" />
+    </>
+  ),
+  // 硬币叠：蚂蚁数科 MaaS（Credit 额度）
+  maas: (
+    <>
+      <ellipse cx="12" cy="6.8" rx="6.4" ry="2.6" />
+      <path d="M5.6 6.8v4.4c0 1.4 2.9 2.6 6.4 2.6s6.4-1.2 6.4-2.6V6.8" />
+      <path d="M5.6 11.2v4.4c0 1.4 2.9 2.6 6.4 2.6s6.4-1.2 6.4-2.6v-4.4" />
     </>
   ),
 };

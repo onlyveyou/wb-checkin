@@ -64,6 +64,8 @@ import type {
   WbaiProbeResult,
   WbaiStatus,
   WorkbuddyQuota,
+  MaasLoginPoll,
+  MaasState,
 } from "./types";
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
@@ -644,3 +646,24 @@ export const freehubSetInject = (
   provider: "orcaterm" | "doubao" | "antigravity" | "loomy" | "any",
   patch: { enabled?: boolean; rotate?: string[]; inject?: string[] },
 ) => invoke<{ ok: boolean; provider: string; inject: InjectEntry }>("freehub_set_inject", { provider, ...patch });
+
+/** 蚂蚁数科 MaaS（只读）：多账号、当前账号、各账号缓存的额度与邀请快照 */
+export const maasState = () => invoke<MaasState>("maas_state");
+
+/** 打开应用内登录窗口（控制台 Token Plan 页，未登录会自动跳蚂蚁云 SSO） */
+export const maasLoginStart = () => invoke<{ started: boolean }>("maas_login_start");
+
+/** 轮询登录窗口：userInfo 成功就保存账号并返回最新 state */
+export const maasLoginPoll = () => invoke<MaasLoginPoll>("maas_login_poll");
+
+export const maasLoginCancel = () => invoke<boolean>("maas_login_cancel");
+
+/** 拉指定账号（缺省为当前账号）的额度总览 / 套餐包 / 邀请信息 */
+export const maasRefresh = (accountId?: string) =>
+  invoke<MaasState>("maas_refresh", { accountId: accountId ?? null });
+
+export const maasSwitch = (accountId: string) =>
+  invoke<MaasState>("maas_switch", { accountId });
+
+export const maasRemove = (accountId: string) =>
+  invoke<MaasState>("maas_remove", { accountId });

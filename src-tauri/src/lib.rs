@@ -25,6 +25,8 @@ mod ferry;
 mod freehub;
 mod growth;
 mod localai;
+// 蚂蚁数科 MaaS：只读查看 Token Plan 用量与邀请信息，不做反代。
+mod maas;
 mod logs;
 #[cfg(target_os = "macos")]
 mod menubar;
@@ -1815,6 +1817,49 @@ fn wbai_logs(lines: Option<usize>) -> Value {
 
 
 // ---------------------------------------------------------------------------
+// 蚂蚁数科 MaaS（Token Plan for Agent）只读面板
+//
+// 只登录看用量剩余与邀请信息：登录在应用内嵌 WebView 窗口完成，cookie 存本机
+// 0600 文件；不反代、不写 models.json、不碰 WorkBuddy 的 API Key 配置。
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn maas_state() -> Value {
+    maas::state()
+}
+
+#[tauri::command]
+fn maas_login_start(app: tauri::AppHandle) -> Result<Value, String> {
+    maas::open_login(&app)
+}
+
+#[tauri::command]
+async fn maas_login_poll(app: tauri::AppHandle) -> Value {
+    maas::poll_login(&app).await
+}
+
+#[tauri::command]
+fn maas_login_cancel(app: tauri::AppHandle) -> bool {
+    maas::cancel_login(&app)
+}
+
+#[tauri::command]
+async fn maas_refresh(account_id: Option<String>) -> Value {
+    maas::refresh(account_id.as_deref()).await
+}
+
+#[tauri::command]
+fn maas_switch(account_id: String) -> Result<Value, String> {
+    maas::switch_account(&account_id)
+}
+
+#[tauri::command]
+fn maas_remove(account_id: String) -> Value {
+    maas::remove_account(&account_id)
+}
+
+
+// ---------------------------------------------------------------------------
 // 菜单栏常驻
 //
 // 点窗口关闭按钮不退出进程，只把窗口收起来，签到调度继续在后台跑——这是
@@ -2480,7 +2525,9 @@ pub fn run() {
         .on_window_event(|window, event| match event {
             // 关闭按钮 = 收起窗口，不退出进程。
             // 进程常驻是自动签到能按时触发的前提，退出入口只保留在菜单栏。
-            WindowEvent::CloseRequested { api, .. } => {
+            // 只对主窗口和 popover 生效：应用内登录窗口（如 maas-login）关闭必须真的销毁，
+            // 否则窗口被隐藏后还在、登录轮询会一直以为用户还开着登录页。
+            WindowEvent::CloseRequested { api, .. } if matches!(window.label(), "main" | POPOVER_LABEL) => {
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -2635,6 +2682,13 @@ pub fn run() {
             wbai_selection,
             wbai_import,
             wbai_logs,
+            maas_state,
+            maas_login_start,
+            maas_login_poll,
+            maas_login_cancel,
+            maas_refresh,
+            maas_switch,
+            maas_remove,
             popover_hide,
             popover_open_main,
             popover_resize,
