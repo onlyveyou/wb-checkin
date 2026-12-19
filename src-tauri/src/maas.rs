@@ -1,8 +1,11 @@
-//! 蚂蚁数科 MaaS（Token Plan for Agent）只读面板。
+//! 蚂蚁数科 MaaS（Token Plan for Agent）面板。
 //!
-//! 这里**不做反代、不写 models.json、不改 API Key**：WorkBuddy 里仍然用用户自己的
-//! API Key 配置。本模块只负责用蚂蚁云账号登录控制台，看套餐用量 / 剩余 Credit，
-//! 以及邀请码与邀请链接。
+//! 做四件事：
+//! 1. 用蚂蚁云账号登录控制台（应用内 WebView），看套餐用量 / 剩余 Credit；
+//! 2. 看邀请码与邀请链接；
+//! 3. 保存用户从官网复制来的 API Key（和登录 cookie 存在同一个 0600 文件里）；
+//! 4. 用保存的 API Key 把 Token Plan 的模型配置进 WorkBuddy 的 `models.json`
+//!    （直连 `https://maas-api.antdigital.com/v1`，不经过本机反代）。
 //!
 //! 登录走应用内嵌 WebView：打开控制台页面，用户在窗口里完成蚂蚁云 SSO（Ant Cloud
 //! IAM），页面在 `maas.antdigital.com` 下发 `authorization` cookie。本进程轮询窗口
@@ -15,10 +18,12 @@
 //!                                                          monthlyConsumedCredit / activePackages / nearestExpire*
 //!   GET /api/v1/tenants/{tenantId}/credit/plan/packages  → 套餐包列表数组
 //!   GET /api/v1/referral/summary                         → referralCode / inviteUrl / invitedCount / earnedCredit / recentRecords
+//!   GET /api/v1/coding-plan/models                       → Token Plan 可用模型清单（降级失败时用内置文档快照）
 //!
 //! 响应外层统一 `{ success, errorMsg, errorCode, data }`；`success !== false` 时取 `data`。
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -28,6 +33,11 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 const BASE: &str = "https://maas.antdigital.com";
 /// 登录完成后要回到的页面：Token Plan for Agent 的额度总览页。
 const CONSOLE_URL: &str = "https://maas.antdigital.com/console/token-plan-agent";
+/// 推理端点（OpenAI 兼容，见官网 docs/quick-access）。
+pub const CHAT_URL: &str = "https://maas-api.antdigital.com/v1/chat/completions";
+/// 写进 WorkBuddy `models.json` 的归属标记（条目 id 形如 `maas/<模型 id>`）。
+const OWNER: &str = "maas";
+const VENDOR: &str = "MaaS";
 /// 应用内登录窗口的 label（不带进 capabilities.windows，避免远程页面拥有 IPC 权限）。
 const LOGIN_WINDOW: &str = "maas-login";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
@@ -47,6 +57,8 @@ struct Account {
     email: String,
     /// 发给 maas.antdigital.com 的 `Cookie` 头（只存本机 0600 文件，不出前端）。
     cookies: String,
+    /// 用户手动粘贴的 Token Plan for Agent API Key（同样只在本机 0600 文件里，不回显全文）。
+    api_key: String,
     saved_at: i64,
     snapshot: Option<Value>,
     /// ok / unauthorized / error / unknown
@@ -84,7 +96,8 @@ fn load_store() -> Store {
         };
         let id = text_of("id");
         let cookies = text_of("cookies");
-        if id.is_empty() || cookies.is_empty() {
+        let api_key = text_of("apiKey");
+        if id.is_empty() || (cookies.is_empty() && api_key.is_empty()) {
             continue;
         }
         store.accounts.push(Account {
@@ -95,6 +108,7 @@ fn load_store() -> Store {
             login_name: text_of("loginName"),
             email: text_of("email"),
             cookies,
+            api_key,
             saved_at: item.get("savedAt").and_then(Value::as_i64).unwrap_or(0),
             snapshot: item.get("snapshot").cloned().filter(|v| v.is_object()),
             status: text_of("status"),
@@ -129,6 +143,7 @@ fn save_store(store: &Store) -> Result<(), String> {
             "loginName": a.login_name,
             "email": a.email,
             "cookies": a.cookies,
+            "apiKey": a.api_key,
             "savedAt": a.saved_at,
             "snapshot": a.snapshot,
             "status": a.status,
@@ -140,7 +155,38 @@ fn save_store(store: &Store) -> Result<(), String> {
     crate::paths::write_private(&file(), &text).map_err(|error| format!("写账号文件失败：{error}"))
 }
 
-/// 给前端的账号视图：**绝不包含 cookies**。
+/// 只给前端看的掩码：保留头 6 位和尾 4 位，完整 Key 不出主进程。
+fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= 10 {
+        return "•".repeat(chars.len());
+    }
+    let head: String = chars[..6].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// 规范化用户粘贴的 API Key：去首尾空白 / 引号 / `Bearer ` 前缀；空串表示清除。
+fn normalize_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed.trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '「' | '」')).trim();
+    let body = match unquoted.get(..7) {
+        Some(head) if head.eq_ignore_ascii_case("bearer ") => unquoted[7..].trim(),
+        _ => unquoted,
+    };
+    if body.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("API Key 里不能有空格或换行，请回到官网重新复制整段 Key。".to_string());
+    }
+    if body.chars().count() > 400 {
+        return Err("内容太长了，请确认只粘贴了 API Key 本身。".to_string());
+    }
+    Ok(body.to_string())
+}
+
+/// 给前端的账号视图：**绝不包含 cookies 与完整 API Key**。
 fn account_view(account: &Account, active_id: &str) -> Value {
     json!({
         "id": account.id,
@@ -154,11 +200,14 @@ fn account_view(account: &Account, active_id: &str) -> Value {
         "status": if account.status.is_empty() { "unknown" } else { account.status.as_str() },
         "error": account.error,
         "checkedAt": account.checked_at,
+        "hasApiKey": !account.api_key.is_empty(),
+        "apiKeyMask": mask_key(&account.api_key),
         "snapshot": account.snapshot.clone().unwrap_or(Value::Null),
     })
 }
 
 fn state_of(store: &Store) -> Value {
+    let configured: Vec<String> = crate::models::channel_models(OWNER);
     json!({
         "accounts": store
             .accounts
@@ -166,6 +215,8 @@ fn state_of(store: &Store) -> Value {
             .map(|account| account_view(account, &store.active))
             .collect::<Vec<_>>(),
         "activeId": store.active,
+        "models": catalog_view(store, &configured),
+        "configuredModels": configured,
     })
 }
 
@@ -355,6 +406,404 @@ fn encode_segment(input: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 模型清单：官方文档快照 + 控制台实时清单
+// ---------------------------------------------------------------------------
+//
+// 倍率取自官网文档《Token Plan for Agent》§4.1「文本与代码模型消耗倍率」（2026-12 快照），
+// 以 qwen3.7-plus = 1x 为基准；`multiplier: None` 表示官方没有公布固定倍率
+// （区间值或未列出）。§3 的图片 / 视频 / 语音 / 向量模型在这里标成 chat=false，
+// 只用来识别并过滤控制台实时清单里的非对话模型。
+
+#[derive(Clone, Copy, Debug)]
+struct DocModel {
+    id: &'static str,
+    vendor: &'static str,
+    multiplier_text: &'static str,
+    multiplier: Option<f64>,
+    scene: &'static str,
+    chat: bool,
+}
+
+const DOC_MODELS: &[DocModel] = &[
+    // §3.1 文本与多模态
+    DocModel { id: "ling-3.2-air", vendor: "Ling", multiplier_text: "0.2x", multiplier: Some(0.2), scene: "日常问答、文本处理", chat: true },
+    DocModel { id: "ling-3.2-flash", vendor: "Ling", multiplier_text: "0.8x", multiplier: Some(0.8), scene: "日常对话、文本处理与 Agent 应用", chat: true },
+    DocModel { id: "lingdt-decision-1.1-27b", vendor: "LingDT", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "lingdt-decision-1.1-4b", vendor: "LingDT", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "lingdt-decision-vl-1.0-4b", vendor: "LingDT", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "lingsante-3.1-flash", vendor: "LingSante", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "lingsante-3.1-air-vl", vendor: "LingSante", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "lingsante-medguard-4b", vendor: "LingSante", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "qwen4-max", vendor: "Qwen", multiplier_text: "4x", multiplier: Some(4.0), scene: "文本生成、内容理解与 Agent 应用", chat: true },
+    DocModel { id: "qwen3.8-max", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "qwen3.8-flash", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "qwen3.7-plus", vendor: "Qwen", multiplier_text: "1x（基准）", multiplier: Some(1.0), scene: "Agent、编程与办公任务", chat: true },
+    DocModel { id: "qwen3-vl-plus", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "视觉理解", chat: true },
+    DocModel { id: "deepseek-v4-pro-0813", vendor: "DeepSeek", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "deepseek-v4.1-flash-1017", vendor: "DeepSeek", multiplier_text: "闲时 0.5x／忙时 1x", multiplier: None, scene: "内容创作、知识问答与 RAG 应用", chat: true },
+    DocModel { id: "kimi-k3.1-pro", vendor: "Kimi", multiplier_text: "8.1x", multiplier: Some(8.1), scene: "文档处理、知识工作与 Agent 任务", chat: true },
+    DocModel { id: "glm-5.4", vendor: "GLM", multiplier_text: "3.6x", multiplier: Some(3.6), scene: "代码生成、推理与 Agent 应用", chat: true },
+    DocModel { id: "glm-5.3", vendor: "GLM", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "glm-5.3-flash", vendor: "GLM", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "minimax-m4", vendor: "MiniMax", multiplier_text: "2.5x", multiplier: Some(2.5), scene: "文本生成与代码任务", chat: true },
+    DocModel { id: "minimax-m3.1-flash", vendor: "MiniMax", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "minimax-m3", vendor: "MiniMax", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    DocModel { id: "step-3.7-flash", vendor: "Step", multiplier_text: "", multiplier: None, scene: "", chat: true },
+    // §3.2 代码模型
+    DocModel { id: "qwen3-coder-flash", vendor: "Qwen", multiplier_text: "0.5–3x（随上下文档位）", multiplier: None, scene: "代码生成、补全与修改", chat: true },
+    DocModel { id: "kimi-k2.7-code", vendor: "Kimi", multiplier_text: "3.35x", multiplier: Some(3.35), scene: "长程代码编写与代码处理", chat: true },
+    // §3.3 图像生成（chat=false，只用于过滤）
+    DocModel { id: "qwen-image-2.0", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "wan2.7-image", vendor: "Wan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "minimax-h3-image", vendor: "MiniMax", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "minimax-h3-image-highspeed", vendor: "MiniMax", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    // §3.4 视频生成
+    DocModel { id: "wan3.0-video", vendor: "Wan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "wan2.7-t2v", vendor: "Wan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "wan2.7-i2v", vendor: "Wan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "wan2.7-r2v", vendor: "Wan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "wan2.7-videoedit", vendor: "Wan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "happyhorse-1.1-t2v", vendor: "HappyHorse", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "happyhorse-1.1-i2v", vendor: "HappyHorse", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "happyhorse-1.1-r2v", vendor: "HappyHorse", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "happywan-prime", vendor: "HappyWan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "happywan", vendor: "HappyWan", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "minimax-h3", vendor: "MiniMax", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "minimax-h3-fast", vendor: "MiniMax", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    // §3.5 语音 / 向量 / 排序
+    DocModel { id: "qwen-audio-3.1-tts-next", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "qwen3-asr-flash-filetrans", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "qwen3-asr-flash", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "text-embedding-v4", vendor: "Text Embedding", multiplier_text: "", multiplier: None, scene: "", chat: false },
+    DocModel { id: "qwen3-rerank", vendor: "Qwen", multiplier_text: "", multiplier: None, scene: "", chat: false },
+];
+
+fn doc_model(id: &str) -> Option<&'static DocModel> {
+    DOC_MODELS.iter().find(|model| model.id.eq_ignore_ascii_case(id))
+}
+
+/// 能不能当 WorkBuddy 的对话模型用。文档里的非文本模型直接排除；控制台新上架、
+/// 文档快照里没有的 id 按常见非对话命名排除，其余当作对话模型。
+fn is_chat_model(id: &str) -> bool {
+    if let Some(entry) = doc_model(id) {
+        return entry.chat;
+    }
+    let lower = id.to_ascii_lowercase();
+    const EXCLUDED: &[&str] = &[
+        "embedding", "rerank", "asr", "tts", "whisper", "speech", "audio", "-image", "image-", "t2v",
+        "i2v", "r2v", "video", "wan2", "wan3", "happyhorse", "happywan",
+    ];
+    !EXCLUDED.iter().any(|word| lower.contains(word))
+}
+
+/// 解析 `/api/v1/coding-plan/models`：可能是数组，也可能包在 `{models|list|items|records}` 里。
+fn live_models_of(value: &Value) -> Vec<Value> {
+    let list = value
+        .as_array()
+        .or_else(|| {
+            ["models", "list", "items", "records"]
+                .iter()
+                .find_map(|key| value.get(*key).and_then(Value::as_array))
+        })
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for item in list.iter().filter(|item| item.is_object()) {
+        let id = first_str(item, &["uniqueId", "modelId", "model", "id", "name"]);
+        if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let name = first_str(item, &["displayName", "name"]);
+        out.push(json!({
+            "id": id,
+            "name": if name.is_empty() { id.clone() } else { name },
+            "provider": first_str(item, &["provider", "vendor", "brand"]),
+        }));
+    }
+    out
+}
+
+fn model_view(
+    id: &str,
+    name: &str,
+    vendor: &str,
+    multiplier_text: &str,
+    multiplier: Option<f64>,
+    scene: &str,
+    source: &str,
+    configured: bool,
+) -> Value {
+    json!({
+        "id": id,
+        "name": if name.is_empty() { id } else { name },
+        "vendor": vendor,
+        "multiplierText": multiplier_text,
+        "multiplier": multiplier,
+        "scene": scene,
+        "source": source,
+        "configured": configured,
+    })
+}
+
+/// 面板上的模型清单：当前账号的实时模型清单优先（控制台返回了就用它），
+/// 拿不到时退回内置的文档快照；倍率与适用场景按 id 从文档表里合并进来。
+fn catalog_view(store: &Store, configured: &[String]) -> Vec<Value> {
+    let configured_set: HashSet<String> = configured.iter().map(|id| id.to_ascii_lowercase()).collect();
+    let live: Vec<Value> = store
+        .accounts
+        .iter()
+        .find(|account| account.id == store.active)
+        .and_then(|account| account.snapshot.as_ref())
+        .and_then(|snapshot| snapshot.get("models"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if live.is_empty() {
+        for entry in DOC_MODELS.iter().filter(|model| model.chat) {
+            if seen.insert(entry.id.to_ascii_lowercase()) {
+                out.push(model_view(
+                    entry.id,
+                    entry.id,
+                    entry.vendor,
+                    entry.multiplier_text,
+                    entry.multiplier,
+                    entry.scene,
+                    "docs",
+                    configured_set.contains(&entry.id.to_ascii_lowercase()),
+                ));
+            }
+        }
+    } else {
+        for item in live {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) || !is_chat_model(&id) {
+                continue;
+            }
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let doc = doc_model(&id);
+            let vendor = doc
+                .map(|entry| entry.vendor)
+                .filter(|value| !value.is_empty())
+                .or_else(|| item.get("provider").and_then(Value::as_str).filter(|value| !value.is_empty()))
+                .unwrap_or("MaaS")
+                .to_string();
+            out.push(model_view(
+                &id,
+                name,
+                &vendor,
+                doc.map(|entry| entry.multiplier_text).unwrap_or(""),
+                doc.and_then(|entry| entry.multiplier),
+                doc.map(|entry| entry.scene).unwrap_or(""),
+                "live",
+                configured_set.contains(&id.to_ascii_lowercase()),
+            ));
+        }
+    }
+
+    // 有倍率的排前面（按倍率升序），没公布倍率的按名字排后面。
+    out.sort_by(|a, b| {
+        let ma = a.get("multiplier").and_then(Value::as_f64);
+        let mb = b.get("multiplier").and_then(Value::as_f64);
+        match (ma, mb) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| {
+            let na = a.get("id").and_then(Value::as_str).unwrap_or("");
+            let nb = b.get("id").and_then(Value::as_str).unwrap_or("");
+            na.cmp(nb)
+        })
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 配置到 WorkBuddy（models.json）
+// ---------------------------------------------------------------------------
+
+fn active_account(store: &Store) -> Option<&Account> {
+    store
+        .accounts
+        .iter()
+        .find(|account| account.id == store.active)
+        .or_else(|| store.accounts.first())
+}
+
+fn result_of(store: &Store, ok: bool, message: impl Into<String>) -> Value {
+    json!({ "ok": ok, "message": message.into(), "state": state_of(store) })
+}
+
+/// 把一串模型 id 补成 `(id, 展示名)`：展示名取当前目录里的名字，找不到就用 id 本身。
+fn pairs_for(store: &Store, ids: &[String]) -> Vec<(String, String)> {
+    let configured: Vec<String> = ids.to_vec();
+    let catalog = catalog_view(store, &configured);
+    ids.iter()
+        .map(|id| {
+            let name = catalog
+                .iter()
+                .find(|item| {
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .map(|value| value.eq_ignore_ascii_case(id))
+                        .unwrap_or(false)
+                })
+                .and_then(|item| item.get("name").and_then(Value::as_str))
+                .filter(|value| !value.is_empty())
+                .unwrap_or(id.as_str())
+                .to_string();
+            (id.clone(), name)
+        })
+        .collect()
+}
+
+/// 把「已配置模型集合」按当前账号的 API Key 重写进 models.json。
+/// 空集合 = 摘掉全部 maas 条目。
+fn inject_ids(store: &Store, ids: &[String]) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(crate::models::remove_channel(OWNER));
+    }
+    let key = active_account(store).map(|account| account.api_key.clone()).unwrap_or_default();
+    if key.is_empty() {
+        return Err("当前账号还没有保存 API Key。".to_string());
+    }
+    let pairs = pairs_for(store, ids);
+    crate::models::inject_channel(OWNER, VENDOR, CHAT_URL, &key, &pairs)
+}
+
+/// 保存（或清除）某个账号的 API Key。
+/// 改的是当前账号时，WorkBuddy 里已配置的 MaaS 条目会跟着用新 Key 重写；
+/// 清空 Key 则顺手把 MaaS 条目摘掉（不再保留旧 Key 的副本）。
+pub fn set_api_key(account_id: &str, raw: &str) -> Value {
+    let key = match normalize_key(raw) {
+        Ok(key) => key,
+        Err(message) => return result_of(&load_store(), false, message),
+    };
+    let mut store = load_store();
+    let Some(slot) = store.accounts.iter_mut().find(|account| account.id == account_id) else {
+        return result_of(&store, false, "账号不存在，请刷新后重试。");
+    };
+    slot.api_key = key.clone();
+    if let Err(error) = save_store(&store) {
+        return result_of(&store, false, error);
+    }
+    let configured = crate::models::channel_models(OWNER);
+    if account_id != store.active {
+        let message = if configured.is_empty() || key.is_empty() {
+            "API Key 已保存（只存在本机 0600 文件里）。"
+        } else {
+            "API Key 已保存（只存在本机 0600 文件里）；切到这个账号后，已配置的模型会用它的 Key 更新。"
+        };
+        return result_of(&store, true, message);
+    }
+    if key.is_empty() {
+        if configured.is_empty() {
+            return result_of(&store, true, "已清除 API Key。");
+        }
+        let removed = crate::models::remove_channel(OWNER);
+        return result_of(
+            &store,
+            true,
+            format!("已清除 API Key，并从 WorkBuddy 移除 {removed} 个 MaaS 模型条目。"),
+        );
+    }
+    if configured.is_empty() {
+        return result_of(&store, true, "API Key 已保存（只存在本机 0600 文件里）。");
+    }
+    match inject_ids(&store, &configured) {
+        Ok(count) => result_of(
+            &store,
+            true,
+            format!("API Key 已保存，并用新 Key 更新了 WorkBuddy 里的 {count} 个 MaaS 模型条目。"),
+        ),
+        Err(error) => result_of(&store, false, format!("API Key 已保存，但更新 WorkBuddy 模型条目失败：{error}")),
+    }
+}
+
+/// 点某个模型的「配置 / 移除」：只增删这一个，其余已配置模型原样保留。
+pub fn config_model(model_id: &str, enabled: bool) -> Value {
+    let store = load_store();
+    let id = model_id.trim();
+    if id.is_empty() || id.contains('/') || id.chars().any(|c| c.is_whitespace()) {
+        return result_of(&store, false, "模型 id 不合法。");
+    }
+    let mut ids: Vec<String> = crate::models::channel_models(OWNER);
+    let position = ids.iter().position(|item| item.eq_ignore_ascii_case(id));
+    let key = active_account(&store).map(|account| account.api_key.clone()).unwrap_or_default();
+
+    if enabled {
+        let catalog = catalog_view(&store, &ids);
+        let known = catalog
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_str).map(|value| value.eq_ignore_ascii_case(id)).unwrap_or(false));
+        if !known {
+            return result_of(&store, false, format!("当前模型清单里没有「{id}」，先点右上角「刷新」。"));
+        }
+        if key.is_empty() {
+            return result_of(&store, false, "当前账号还没保存 API Key：先在上方「API Key」粘贴保存，再点配置。");
+        }
+        if position.is_none() {
+            ids.push(id.to_string());
+        }
+    } else if let Some(index) = position {
+        ids.remove(index);
+    } else {
+        return result_of(&store, true, "这个模型本来就没有配置到 WorkBuddy。");
+    }
+
+    let display = {
+        let catalog = catalog_view(&store, &ids);
+        catalog
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str).map(|value| value.eq_ignore_ascii_case(id)).unwrap_or(false))
+            .and_then(|item| item.get("name").and_then(Value::as_str))
+            .unwrap_or(id)
+            .to_string()
+    };
+    match inject_ids(&store, &ids) {
+        Ok(_) if enabled => result_of(
+            &store,
+            true,
+            format!("已把「{display}」配置到 WorkBuddy（模型 id：maas/{id}）。重启 WorkBuddy 后在模型列表里可见。"),
+        ),
+        Ok(_) if ids.is_empty() => result_of(&store, true, format!("已把「{display}」从 WorkBuddy 移除，MaaS 条目已清空。")),
+        Ok(_) => result_of(&store, true, format!("已把「{display}」从 WorkBuddy 移除。")),
+        Err(error) => result_of(&store, false, error),
+    }
+}
+
+/// 一键把当前清单里的全部对话模型配置到 WorkBuddy（用当前账号保存的 API Key）。
+pub fn config_all() -> Value {
+    let store = load_store();
+    let key = active_account(&store).map(|account| account.api_key.clone()).unwrap_or_default();
+    if key.is_empty() {
+        return result_of(&store, false, "当前账号还没保存 API Key：先在上方「API Key」粘贴保存，再一键配置。");
+    }
+    let configured = crate::models::channel_models(OWNER);
+    let catalog = catalog_view(&store, &configured);
+    let ids: Vec<String> = catalog
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if ids.is_empty() {
+        return result_of(&store, false, "模型清单是空的，点右上角「刷新」后再试。");
+    }
+    match inject_ids(&store, &ids) {
+        Ok(count) => result_of(
+            &store,
+            true,
+            format!("已把 {count} 个 MaaS 模型配置到 WorkBuddy（全部使用当前账号保存的 API Key）。重启 WorkBuddy 后可见。"),
+        ),
+        Err(error) => result_of(&store, false, error),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
 
@@ -450,11 +899,25 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
         }
     };
 
+    // 模型清单只是锦上添花：拿不到就退回内置的文档快照，不影响额度与邀请。
+    let models = match get_with_cookie(&account.cookies, "/api/v1/coding-plan/models").await {
+        Ok(value) => live_models_of(&value),
+        Err(ApiError::Unauthorized) => {
+            warnings.push("模型清单读取失败：登录态无权限".to_string());
+            Vec::new()
+        }
+        Err(ApiError::Failed(message)) => {
+            warnings.push(format!("模型清单读取失败：{message}"));
+            Vec::new()
+        }
+    };
+
     Ok(json!({
         "fetchedAt": crate::paths::now_ms(),
         "overview": overview_of(&overview_value),
         "packages": packages,
         "referral": referral,
+        "models": models,
         "warnings": warnings,
     }))
 }
@@ -514,11 +977,19 @@ pub fn switch_account(account_id: &str) -> Result<Value, String> {
     }
     store.active = account_id.to_string();
     save_store(&store)?;
+    // WorkBuddy 里已配置的 MaaS 条目跟着当前账号的 Key 走：新账号存了 Key 就重写一遍；
+    // 没存 Key 则保持原样（面板会提示当前账号未保存 Key）。
+    let configured = crate::models::channel_models(OWNER);
+    let key = active_account(&store).map(|a| a.api_key.clone()).unwrap_or_default();
+    if !configured.is_empty() && !key.is_empty() {
+        let _ = inject_ids(&store, &configured);
+    }
     Ok(state_of(&store))
 }
 
 pub fn remove_account(account_id: &str) -> Value {
     let mut store = load_store();
+    let was_active = store.active == account_id;
     store.accounts.retain(|a| a.id != account_id);
     if !store.accounts.iter().any(|a| a.id == store.active) {
         store.active = store
@@ -528,6 +999,19 @@ pub fn remove_account(account_id: &str) -> Value {
             .unwrap_or_default();
     }
     let _ = save_store(&store);
+    // 删的是当前账号：它保存的 Key 已经从本机抹掉，WorkBuddy 里的副本也要跟着处理 ——
+    // 下一个账号有 Key 就换成它的，没有就把 maas 条目整批摘掉。
+    if was_active {
+        let configured = crate::models::channel_models(OWNER);
+        if !configured.is_empty() {
+            let key = active_account(&store).map(|a| a.api_key.clone()).unwrap_or_default();
+            if key.is_empty() {
+                crate::models::remove_channel(OWNER);
+            } else {
+                let _ = inject_ids(&store, &configured);
+            }
+        }
+    }
     state_of(&store)
 }
 
@@ -640,6 +1124,7 @@ pub async fn poll_login(app: &AppHandle) -> Value {
                 login_name,
                 email,
                 cookies,
+                api_key: String::new(),
                 saved_at: now,
                 snapshot: None,
                 status: "ok".into(),
@@ -766,5 +1251,96 @@ mod tests {
     fn encode_segment_escapes_non_safe_chars() {
         assert_eq!(encode_segment("tenant-1_abc.9"), "tenant-1_abc.9");
         assert_eq!(encode_segment("a/b c"), "a%2Fb%20c");
+    }
+
+    #[test]
+    fn mask_key_keeps_head_and_tail_only() {
+        assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("short"), "•••••");
+        assert_eq!(mask_key("sk-dt-1234567890abcd"), "sk-dt-…abcd");
+    }
+
+    #[test]
+    fn normalize_key_accepts_pasted_forms_and_rejects_spaces() {
+        assert_eq!(normalize_key("  sk-dt-abc123  ").unwrap(), "sk-dt-abc123");
+        assert_eq!(normalize_key("\"sk-dt-abc123\"").unwrap(), "sk-dt-abc123");
+        assert_eq!(normalize_key("Bearer sk-dt-abc123").unwrap(), "sk-dt-abc123");
+        assert_eq!(normalize_key("bearer   sk-dt-abc123 ").unwrap(), "sk-dt-abc123");
+        assert_eq!(normalize_key("").unwrap(), "");
+        assert_eq!(normalize_key("   ").unwrap(), "");
+        assert!(normalize_key("sk-dt-abc 123").is_err());
+        assert!(normalize_key("sk-dt-abc\n123").is_err());
+        // 多字节前缀不能因为切片 panic
+        assert_eq!(normalize_key("「sk-dt-abc123」").unwrap(), "sk-dt-abc123");
+        assert_eq!(normalize_key("中文sk").unwrap(), "中文sk");
+    }
+
+    #[test]
+    fn is_chat_model_filters_out_non_text_models() {
+        assert!(is_chat_model("qwen3.7-plus"));
+        assert!(is_chat_model("kimi-k2.7-code"));
+        assert!(is_chat_model("some-brand-new-chat-model"));
+        assert!(!is_chat_model("text-embedding-v4"));
+        assert!(!is_chat_model("qwen-image-2.0"));
+        assert!(!is_chat_model("wan2.7-t2v"));
+        assert!(!is_chat_model("qwen3-asr-flash"));
+        assert!(!is_chat_model("unknown-embedding-model"));
+    }
+
+    #[test]
+    fn live_models_accept_array_or_wrapped_and_skip_non_chat() {
+        let items = json!([
+            { "uniqueId": "qwen3.7-plus", "name": "qwen3.7-plus", "provider": "QWEN" },
+            { "uniqueId": "qwen3.7-plus", "name": "重复的" },
+            { "uniqueId": "text-embedding-v4", "name": "embedding" },
+            { "name": "缺 id" }
+        ]);
+        let from_array = live_models_of(&items);
+        // 这里只做去重与字段归一；非对话模型的过滤在 catalog_view 里按 is_chat_model 做。
+        assert_eq!(from_array.len(), 3);
+        assert_eq!(from_array[0]["id"], "qwen3.7-plus");
+        assert_eq!(from_array[0]["provider"], "QWEN");
+
+        let wrapped = live_models_of(&json!({ "models": [{ "uniqueId": "glm-5.4", "displayName": "GLM-5.4" }] }));
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0]["name"], "GLM-5.4");
+        assert!(live_models_of(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn catalog_falls_back_to_docs_and_merges_live_models() {
+        let mut store = Store { accounts: vec![], active: "a1".into() };
+        let docs = catalog_view(&store, &[]);
+        assert!(docs.len() >= 20, "文档快照应该覆盖文本与代码模型");
+        assert!(docs.iter().all(|m| m["source"] == "docs"));
+        // 有倍率的按倍率升序排在最前，第一个应该是 0.2x 的 ling-3.2-air
+        assert_eq!(docs[0]["id"], "ling-3.2-air");
+        assert_eq!(docs[0]["multiplier"], 0.2);
+        let qwen = docs.iter().find(|m| m["id"] == "qwen3.7-plus").unwrap();
+        assert_eq!(qwen["multiplier"], 1.0);
+        assert_eq!(qwen["multiplierText"], "1x（基准）");
+
+        // 实时清单里的模型：合并文档倍率，非对话模型被过滤，未知模型保留
+        store.accounts.push(Account {
+            id: "a1".into(),
+            snapshot: Some(json!({
+                "models": [
+                    { "id": "kimi-k2.7-code", "name": "Kimi K2.7 Code", "provider": "MOONSHOT" },
+                    { "id": "qwen-image-2.0", "name": "qwen-image-2.0" },
+                    { "id": "fresh-model-x", "name": "Fresh X", "provider": "ACME" }
+                ]
+            })),
+            ..Default::default()
+        });
+        let live = catalog_view(&store, &["kimi-k2.7-code".to_string()]);
+        let ids: Vec<&str> = live.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["kimi-k2.7-code", "fresh-model-x"]);
+        assert_eq!(live[0]["multiplier"], 3.35);
+        assert_eq!(live[0]["vendor"], "Kimi");
+        assert_eq!(live[0]["name"], "Kimi K2.7 Code");
+        assert_eq!(live[0]["configured"], true);
+        assert_eq!(live[1]["vendor"], "ACME");
+        assert_eq!(live[1]["source"], "live");
+        assert_eq!(live[1]["configured"], false);
     }
 }

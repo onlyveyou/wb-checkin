@@ -1817,10 +1817,11 @@ fn wbai_logs(lines: Option<usize>) -> Value {
 
 
 // ---------------------------------------------------------------------------
-// 蚂蚁数科 MaaS（Token Plan for Agent）只读面板
+// 蚂蚁数科 MaaS（Token Plan for Agent）面板
 //
-// 只登录看用量剩余与邀请信息：登录在应用内嵌 WebView 窗口完成，cookie 存本机
-// 0600 文件；不反代、不写 models.json、不碰 WorkBuddy 的 API Key 配置。
+// 登录看用量剩余与邀请信息（应用内 WebView 登录，cookie 存本机 0600 文件）；
+// 手动粘贴的 API Key 与 cookie 存在同一个账号记录里，用来把模型一键配置进
+// WorkBuddy 的 models.json（直连官方端点，不经过本机反代）。
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -1856,6 +1857,21 @@ fn maas_switch(account_id: String) -> Result<Value, String> {
 #[tauri::command]
 fn maas_remove(account_id: String) -> Value {
     maas::remove_account(&account_id)
+}
+
+#[tauri::command]
+fn maas_set_api_key(account_id: String, api_key: String) -> Value {
+    maas::set_api_key(&account_id, &api_key)
+}
+
+#[tauri::command]
+fn maas_config_model(model_id: String, enabled: bool) -> Value {
+    maas::config_model(&model_id, enabled)
+}
+
+#[tauri::command]
+fn maas_config_all() -> Value {
+    maas::config_all()
 }
 
 
@@ -2689,6 +2705,9 @@ pub fn run() {
             maas_refresh,
             maas_switch,
             maas_remove,
+            maas_set_api_key,
+            maas_config_model,
+            maas_config_all,
             popover_hide,
             popover_open_main,
             popover_resize,

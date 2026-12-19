@@ -189,7 +189,7 @@ const NAV_GROUPS: {
       { key: "ferry", label: "OpenCode", hint: "借 opencode 的免费模型，需要 Node 22+" },
       { key: "wbai", label: "WorkBuddyAI", hint: "借 workbuddyAI 账号的额度，可多账号切换" },
       { key: "croli", label: "Croli", hint: "网页登录 Croli 账号，多账号切换与每日签到" },
-      { key: "maas", label: "蚂蚁 MaaS", hint: "登录蚂蚁数科账号看 Token Plan 用量与邀请（只读，不反代）" },
+      { key: "maas", label: "蚂蚁 MaaS", hint: "登录蚂蚁数科账号看 Token Plan 用量与邀请，保存 API Key 并配置模型到 WorkBuddy" },
       { key: "freehub", label: "Any", hint: "接任意 OpenAI 兼容上游，需要本机网关" },
     ],
   },
@@ -1084,7 +1084,7 @@ export default function App() {
             : tab === "croli"
               ? "网页登录 · 多账号切换 · 每日签到"
               : tab === "maas"
-                ? "只读 · Token Plan 用量、剩余与邀请信息"
+                ? "Token Plan 用量、剩余与邀请 · 保存 API Key · 模型一键配置到 WorkBuddy"
                 : tab === "freehub"
               ? "需要本机网关 8901 · 接任意 OpenAI 兼容上游"
               : tab.startsWith("hub:")

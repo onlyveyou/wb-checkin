@@ -1,19 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../api";
-import type { MaasAccount, MaasPackage, MaasState } from "../types";
+import type { MaasAccount, MaasModel, MaasPackage, MaasState } from "../types";
 
 /**
- * 蚂蚁数科 MaaS（Token Plan for Agent）只读面板。
+ * 蚂蚁数科 MaaS（Token Plan for Agent）面板。
  *
- * 只干三件事：多账号登录、看额度和剩余、看邀请码与邀请链接。
- * 不做反代、不写 models.json、不碰 WorkBuddy 的 API Key 配置。
- *
- * 登录是在应用内弹出的 WebView 窗口里完成的（蚂蚁云 SSO），主进程轮询窗口
- * cookie，一旦 userInfo 可读就保存账号并关闭窗口；面板每 1.5 秒问一次结果。
+ * - 多账号登录（应用内 WebView 完成蚂蚁云 SSO），看额度 / 套餐包 / 邀请；
+ * - 保存用户从官网复制来的 API Key（与登录 cookie 同存 0600 账号文件，只显示掩码）；
+ * - 展示各模型的参考积分消耗倍率，点模型「配置 / 移除」或「一键配置」写进
+ *   WorkBuddy 的 models.json（直连 https://maas-api.antdigital.com/v1，不做反代）。
  */
 
 const LOGIN_POLL_MS = 1500;
 const AUTO_REFRESH_MS = 60000;
+const API_KEY_PAGE = "https://maas.antdigital.com/console/apiKey";
+const PRICING_PAGE = "https://maas.antdigital.com/pricing";
+
+function multiplierClass(value: number | null): string {
+  if (value == null) return "";
+  if (value <= 1) return "ok";
+  if (value <= 3) return "";
+  return "warn";
+}
 
 function formatCredit(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
@@ -93,10 +101,19 @@ export default function MaasPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [login, setLogin] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [showKey, setShowKey] = useState(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
   const loginActiveRef = useRef(false);
+
+  // 切换当前账号后清掉没保存的 Key 输入，避免把上一个账号的草稿存到新账号名下。
+  const activeId = state?.activeId ?? "";
+  useEffect(() => {
+    setKeyDraft("");
+    setShowKey(false);
+  }, [activeId]);
 
   const refreshActive = useCallback(
     async (accountId?: string, silent = false) => {
@@ -260,6 +277,72 @@ export default function MaasPanel({
     }
   }
 
+  async function saveKey(accountId: string) {
+    const value = keyDraft.trim();
+    if (!value) return;
+    setBusy("key:save");
+    setNotice(null);
+    try {
+      const result = await api.maasSetApiKey(accountId, value);
+      setState(result.state);
+      if (result.ok) {
+        setKeyDraft("");
+        setShowKey(false);
+      }
+      if (result.ok) setNotice(result.message);
+      else onError(result.message);
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function clearKey(accountId: string) {
+    setBusy("key:clear");
+    setNotice(null);
+    try {
+      const result = await api.maasSetApiKey(accountId, "");
+      setState(result.state);
+      if (result.ok) setNotice(result.message);
+      else onError(result.message);
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function configureModel(modelId: string, enabled: boolean) {
+    setBusy(`model:${modelId}`);
+    setNotice(null);
+    try {
+      const result = await api.maasConfigModel(modelId, enabled);
+      setState(result.state);
+      if (result.ok) setNotice(result.message);
+      else onError(result.message);
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function configureAll() {
+    setBusy("all");
+    setNotice(null);
+    try {
+      const result = await api.maasConfigAll();
+      setState(result.state);
+      if (result.ok) setNotice(result.message);
+      else onError(result.message);
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function copyText(text: string, label: string) {
     if (!text) return;
     let copied = false;
@@ -294,6 +377,9 @@ export default function MaasPanel({
   const overview = snapshot?.overview ?? null;
   const packages: MaasPackage[] = snapshot?.packages ?? [];
   const referral = snapshot?.referral ?? null;
+  const models: MaasModel[] = state?.models ?? [];
+  const configuredCount = models.filter((item) => item.configured).length;
+  const activeHasKey = Boolean(activeAccount?.hasApiKey);
 
   const remaining = overview?.totalRemainingCredit ?? null;
   const total = overview?.totalCredit ?? null;
@@ -308,8 +394,8 @@ export default function MaasPanel({
         <div>
           <div className="ferry-title">蚂蚁数科 MaaS</div>
           <div className="ferry-sub">
-            Token Plan for Agent 只读面板：登录蚂蚁云账号查看额度剩余、套餐包与邀请码 / 邀请链接。
-            不做反代，不写 WorkBuddy 配置；WorkBuddy 里的模型仍用你自己的 API Key。
+            Token Plan for Agent 面板：登录蚂蚁云账号看额度 / 套餐 / 邀请；粘贴官网复制的 API Key
+            （只存本机），再把模型一键配置到 WorkBuddy。直连 maas-api.antdigital.com，不做反代。
           </div>
         </div>
         <div className="ferry-actions">
@@ -362,7 +448,8 @@ export default function MaasPanel({
           <div className="big">还没有登录蚂蚁数科 MaaS</div>
           <div className="hint">
             点「登录账号」会弹出应用内登录窗口，登录完成后这里显示 Token Plan 的额度剩余、
-            套餐包和邀请码 / 邀请链接。
+            套餐包、邀请码 / 邀请链接；还可以保存 API Key 并把模型配置到 WorkBuddy。
+            新用户可在官网免费领取 1,000 Credit（新客限 1 次）。
           </div>
           <div style={{ marginTop: 16 }}>
             <button
@@ -415,6 +502,9 @@ export default function MaasPanel({
                     </div>
                   </div>
                   {account.active && <span className="pill on">使用中</span>}
+                  <span className={`pill${account.hasApiKey ? " ok" : ""}`}>
+                    {account.hasApiKey ? "已存 Key" : "未存 Key"}
+                  </span>
                   {account.status === "unauthorized" && (
                     <span className="pill danger">需重新登录</span>
                   )}
@@ -435,7 +525,8 @@ export default function MaasPanel({
             })}
             <div className="row">
               <div className="row-hint" style={{ flex: 1 }}>
-                点账号左侧圆点切换当前查看的账号；删除只清本机保存的登录 cookie，不影响网站账号。
+                点账号左侧圆点切换当前查看的账号；删除只清本机保存的登录 cookie 与该账号的 API Key，
+                不影响蚂蚁数科网站上的账号。WorkBuddy 里已配置的 MaaS 条目会跟着当前账号的 Key 走。
               </div>
               {confirmRemove && (
                 <button className="btn sm ghost" onClick={() => setConfirmRemove(null)}>
@@ -444,6 +535,83 @@ export default function MaasPanel({
               )}
             </div>
           </div>
+
+          {activeAccount && (
+            <>
+              <div className="section-head">
+                <h2>API Key</h2>
+                <span className="sub">当前账号：{accountTitle(activeAccount)}</span>
+              </div>
+              <div className="panel settings">
+                <div className="fh-block">
+                  <div className="fh-block-head">
+                    <div className="row-label">Token Plan for Agent API Key</div>
+                    <div className="row-hint">
+                      到控制台「API Key」页复制 <b>Token Plan for Agent</b> 类型的 Key，粘贴到这里保存。
+                      Key 和登录 cookie 存在同一个本机文件（~/.wb-checkin/maas-accounts.json，权限 0600），
+                      页面只显示掩码；配置模型时会写进 WorkBuddy 的模型条目。
+                    </div>
+                  </div>
+                  <div className="field">
+                    <input
+                      className="fh-mono"
+                      type={showKey ? "text" : "password"}
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        activeAccount.hasApiKey
+                          ? `已保存：${activeAccount.apiKeyMask}（粘贴新 Key 可替换）`
+                          : "粘贴 sk-… API Key"
+                      }
+                      value={keyDraft}
+                      onChange={(event) => setKeyDraft(event.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div className="row-hint" style={{ flex: 1, minWidth: 160 }}>
+                      {activeAccount.hasApiKey
+                        ? `已保存 ${activeAccount.apiKeyMask}`
+                        : "还没有保存 API Key；保存后才能把模型配置到 WorkBuddy。"}
+                    </div>
+                    <button className="btn sm ghost" onClick={() => setShowKey((value) => !value)}>
+                      {showKey ? "隐藏" : "显示"}
+                    </button>
+                    {activeAccount.hasApiKey && (
+                      <button
+                        className="btn sm ghost"
+                        disabled={busy === "key:clear"}
+                        title="清除本机保存的 API Key；WorkBuddy 里的 MaaS 模型条目会一并移除"
+                        onClick={() => void clearKey(activeAccount.id)}
+                      >
+                        {busy === "key:clear" ? "清除中…" : "清除"}
+                      </button>
+                    )}
+                    <button
+                      className="btn sm primary"
+                      disabled={busy === "key:save" || !keyDraft.trim()}
+                      onClick={() => void saveKey(activeAccount.id)}
+                    >
+                      {busy === "key:save" ? "保存中…" : activeAccount.hasApiKey ? "更新 API Key" : "保存 API Key"}
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div
+                      className="row-hint"
+                      style={{ flex: 1, minWidth: 160, userSelect: "all", wordBreak: "break-all" }}
+                    >
+                      控制台 API Key 页：{API_KEY_PAGE}
+                    </div>
+                    <button
+                      className="btn sm ghost"
+                      onClick={() => void copyText(API_KEY_PAGE, "控制台 API Key 页地址")}
+                    >
+                      复制地址
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="section-head">
             <h2>额度与剩余</h2>
@@ -625,6 +793,126 @@ export default function MaasPanel({
           )}
 
           <div className="section-head">
+            <h2>模型</h2>
+            <span className="sub">
+              {models.length > 0
+                ? configuredCount > 0
+                  ? `已配置 ${configuredCount} / ${models.length} 个到 WorkBuddy`
+                  : `${models.length} 个 · 尚未配置到 WorkBuddy`
+                : "模型清单为空"}
+            </span>
+          </div>
+          <div className="panel settings">
+            <div className="row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="row-label">一键配置到 WorkBuddy</div>
+                <div className="row-hint">
+                  把清单里的 {models.length} 个对话模型都用当前账号保存的 API Key 写进 WorkBuddy 的模型列表
+                  （id 形如 maas/模型名，端点 maas-api.antdigital.com/v1）。重启 WorkBuddy 后可见。
+                </div>
+              </div>
+              <button
+                className="btn primary"
+                disabled={!activeHasKey || busy === "all" || models.length === 0}
+                onClick={() => void configureAll()}
+              >
+                {busy === "all" ? "配置中…" : "一键配置"}
+              </button>
+            </div>
+            {!activeHasKey && (
+              <div className="row">
+                <div className="row-hint">
+                  当前账号还没有保存 API Key：先在「API Key」区粘贴保存，才能配置模型。
+                </div>
+              </div>
+            )}
+            {models.map((model) => {
+              const isBusy = busy === `model:${model.id}`;
+              return (
+                <div className="row" key={model.id}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div
+                      className="row-label"
+                      style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                    >
+                      <span style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}>
+                        {model.id}
+                      </span>
+                      {model.vendor && <span className="pill">{model.vendor}</span>}
+                      {model.multiplierText ? (
+                        <span className={`pill ${multiplierClass(model.multiplier)}`}>
+                          {model.multiplierText}
+                        </span>
+                      ) : (
+                        <span className="pill">倍率未公布</span>
+                      )}
+                      {model.configured && <span className="pill ok">已配置</span>}
+                    </div>
+                    <div className="row-hint">
+                      {model.scene ? `${model.scene} · ` : ""}
+                      {model.multiplier != null
+                        ? `参考积分消耗 ${model.multiplierText}（基准 qwen3.7-plus = 1x）`
+                        : "官方文档未给出固定积分倍率，实际扣减以账单为准"}
+                      {model.source === "docs" ? " · 来自文档快照" : ""}
+                    </div>
+                  </div>
+                  <button
+                    className={`btn sm${model.configured ? " ghost" : ""}`}
+                    disabled={isBusy || (!model.configured && !activeHasKey)}
+                    onClick={() => void configureModel(model.id, !model.configured)}
+                  >
+                    {isBusy ? "处理中…" : model.configured ? "移除" : "配置"}
+                  </button>
+                </div>
+              );
+            })}
+            <div className="row">
+              <div className="row-hint" style={{ maxWidth: "none" }}>
+                倍率来自官网文档《Token Plan for Agent》的「文本与代码模型消耗倍率」（以 qwen3.7-plus = 1x 为基准，
+                2026-12 快照）；它只用于估算同类任务的相对消耗，实际扣减以账单记录为准。
+              </div>
+            </div>
+          </div>
+
+          <div className="section-head">
+            <h2>免费积分与套餐</h2>
+            <span className="sub">官网公开信息（2026-12 快照，以官网为准）</span>
+          </div>
+          <div className="panel settings">
+            <div className="row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="row-label">新用户免费领取 1,000 Credit</div>
+                <div className="row-hint">
+                  新客限 1 次，官网标注约 2,000 次对话；在定价页点「免费领取」即可（{PRICING_PAGE}）。
+                </div>
+              </div>
+              <button
+                className="btn sm ghost"
+                onClick={() => void copyText(PRICING_PAGE, "定价页地址")}
+              >
+                复制定价页
+              </button>
+            </div>
+            <div className="row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="row-label">邀请好友：双方各得 2,000 Credits</div>
+                <div className="row-hint">
+                  好友通过你的邀请链接注册并绑定，你和好友各得 2,000 Credits，活动规则以官网为准。
+                </div>
+              </div>
+            </div>
+            <div className="row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="row-label">付费套餐（月付）</div>
+                <div className="row-hint">
+                  探索版 ¥29 / 3,750 · 构建版 ¥189 / 27,500 · 进阶版 ¥689 / 100,000 · 规模版
+                  ¥1,289 / 200,000（单位：Credit / 月）
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="section-head">
             <h2>邀请</h2>
             {referral?.inviteUrl ? (
               <span className="sub">好友注册并绑定后双方都有 Credit 奖励</span>
@@ -723,8 +1011,9 @@ export default function MaasPanel({
           </div>
 
           <div className="ferry-note">
-            数据来自 maas.antdigital.com 控制台同源接口，只在本机展示；登录 cookie 存在
-            ~/.wb-checkin/maas-accounts.json（0600）。
+            数据来自 maas.antdigital.com 控制台同源接口；登录 cookie 与 API Key 都存在
+            ~/.wb-checkin/maas-accounts.json（0600，仅本人可读）。配置模型只写带
+            wbCheckinOwner=maas 标记的条目到 ~/.workbuddy/models.json，不影响你自己加的模型。
           </div>
         </>
       )}

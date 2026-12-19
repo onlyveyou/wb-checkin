@@ -64,6 +64,7 @@ import type {
   WbaiProbeResult,
   WbaiStatus,
   WorkbuddyQuota,
+  MaasActionResult,
   MaasLoginPoll,
   MaasState,
 } from "./types";
@@ -647,7 +648,7 @@ export const freehubSetInject = (
   patch: { enabled?: boolean; rotate?: string[]; inject?: string[] },
 ) => invoke<{ ok: boolean; provider: string; inject: InjectEntry }>("freehub_set_inject", { provider, ...patch });
 
-/** 蚂蚁数科 MaaS（只读）：多账号、当前账号、各账号缓存的额度与邀请快照 */
+/** 蚂蚁数科 MaaS：多账号、当前账号、额度与邀请快照、模型清单（含倍率与是否已配置） */
 export const maasState = () => invoke<MaasState>("maas_state");
 
 /** 打开应用内登录窗口（控制台 Token Plan 页，未登录会自动跳蚂蚁云 SSO） */
@@ -658,7 +659,7 @@ export const maasLoginPoll = () => invoke<MaasLoginPoll>("maas_login_poll");
 
 export const maasLoginCancel = () => invoke<boolean>("maas_login_cancel");
 
-/** 拉指定账号（缺省为当前账号）的额度总览 / 套餐包 / 邀请信息 */
+/** 拉指定账号（缺省为当前账号）的额度总览 / 套餐包 / 邀请信息 / 模型清单 */
 export const maasRefresh = (accountId?: string) =>
   invoke<MaasState>("maas_refresh", { accountId: accountId ?? null });
 
@@ -667,3 +668,14 @@ export const maasSwitch = (accountId: string) =>
 
 export const maasRemove = (accountId: string) =>
   invoke<MaasState>("maas_remove", { accountId });
+
+/** 保存（或传空串清除）某个账号的 API Key：和登录 cookie 存在同一个账号记录里 */
+export const maasSetApiKey = (accountId: string, apiKey: string) =>
+  invoke<MaasActionResult>("maas_set_api_key", { accountId, apiKey });
+
+/** 点某个模型：配置到 / 移出 WorkBuddy 的模型列表（用当前账号保存的 API Key） */
+export const maasConfigModel = (modelId: string, enabled: boolean) =>
+  invoke<MaasActionResult>("maas_config_model", { modelId, enabled });
+
+/** 一键把清单里的全部对话模型配置到 WorkBuddy */
+export const maasConfigAll = () => invoke<MaasActionResult>("maas_config_all");

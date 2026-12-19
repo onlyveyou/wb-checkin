@@ -1352,11 +1352,18 @@ export interface MaasReferral {
   recentRecords: MaasReferralRecord[];
 }
 
+export interface MaasLiveModel {
+  id: string;
+  name: string;
+  provider?: string;
+}
+
 export interface MaasSnapshot {
   fetchedAt: number;
   overview: MaasOverview | null;
   packages: MaasPackage[];
   referral: MaasReferral | null;
+  models?: MaasLiveModel[];
   warnings?: string[];
 }
 
@@ -1372,12 +1379,37 @@ export interface MaasAccount {
   status: string;
   error: string;
   checkedAt: number;
+  hasApiKey: boolean;
+  apiKeyMask: string;
   snapshot: MaasSnapshot | null;
+}
+
+/** 面板里一个可配置到 WorkBuddy 的 MaaS 模型 */
+export interface MaasModel {
+  id: string;
+  name: string;
+  vendor: string;
+  /** 参考积分消耗倍率（以 qwen3.7-plus = 1x 为基准），官方未公布时为 null */
+  multiplier: number | null;
+  multiplierText: string;
+  scene: string;
+  /** live = 控制台实时清单；docs = 内置文档快照 */
+  source: string;
+  configured: boolean;
 }
 
 export interface MaasState {
   accounts: MaasAccount[];
   activeId: string;
+  models?: MaasModel[];
+  configuredModels?: string[];
+}
+
+/** 保存 API Key / 配置模型 / 一键配置 的结果 */
+export interface MaasActionResult {
+  ok: boolean;
+  message: string;
+  state: MaasState;
 }
 
 export interface MaasLoginPoll {

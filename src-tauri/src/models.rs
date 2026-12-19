@@ -985,6 +985,30 @@ fn channel_count_in(path: &Path, owner: &str) -> usize {
         .count()
 }
 
+/// `models.json` 里这个渠道当前写着的模型 id（去掉 `owner/` 前缀，`~` 后缀也去掉）。
+/// 给需要「只改其中一个模型」的渠道用：拿它算新集合，再整体交回 `inject_channel`。
+pub fn channel_models(owner: &str) -> Vec<String> {
+    channel_models_in(&models_path(), owner)
+}
+
+fn channel_models_in(path: &Path, owner: &str) -> Vec<String> {
+    let prefix = format!("{owner}/");
+    let mut out = Vec::new();
+    for item in read_list(path) {
+        if !is_ours_channel(&item, owner) {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let model = id.strip_prefix(&prefix).unwrap_or(id).trim_end_matches('~');
+        if !model.is_empty() {
+            out.push(model.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,6 +1247,20 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["name"], json!("我手写的"), "手写条目原样保留");
         assert_eq!(items[1]["id"], json!("croli/glm-5~"), "撞名加后缀，不覆盖");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn channel_models_strips_owner_prefix_and_trailing_tilde() {
+        let path = temp_models(json!([
+            {"id": "deepseek-chat", "name": "自己的", "url": "https://api.deepseek.com/v1/chat/completions"},
+            {"id": "maas/a", "name": "A", "url": "https://x/v1/chat/completions", "wbCheckinOwner": "maas"},
+            {"id": "maas/b~", "name": "B", "url": "https://x/v1/chat/completions", "wbCheckinOwner": "maas"},
+            {"id": "croli/glm-5", "name": "GLM-5", "url": "https://y/v1/chat/completions", "wbCheckinOwner": "croli"}
+        ]));
+        assert_eq!(channel_models_in(&path, "maas"), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(channel_models_in(&path, "croli"), vec!["glm-5".to_string()]);
+        assert!(channel_models_in(&path, "nobody").is_empty());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
