@@ -1845,8 +1845,8 @@ fn maas_login_cancel(app: tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
-async fn maas_refresh(account_id: Option<String>) -> Value {
-    maas::refresh(account_id.as_deref()).await
+async fn maas_refresh(app: tauri::AppHandle, account_id: Option<String>) -> Value {
+    maas::refresh(Some(&app), account_id.as_deref()).await
 }
 
 #[tauri::command]

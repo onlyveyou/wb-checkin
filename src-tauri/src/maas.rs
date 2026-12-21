@@ -11,6 +11,12 @@
 //! IAM），页面在 `maas.antdigital.com` 下发 `authorization` cookie。本进程轮询窗口
 //! cookie，用同一份 cookie 调 `/onexapi/common/spi/userInfo` 确认登录成功后落盘。
 //!
+//! 蚂蚁云 IAM 的 `authorization` 会话约 1 天过期；为了尽量少让用户重新登录，登录时
+//! 除了 `antdigital.com` 域的请求头，还会把 `alipay.com` / `antdigital.com` 的完整
+//! cookie jar（含蚂蚁云 SSO 会话）存进同一个 0600 文件。刷新遇到 403 时，会开一个
+//! 隐藏 WebView 注入这些 cookie 走一遍 SSO，若 SSO 会话还有效就自动换回新的
+//! `authorization`（静默续期）；失败再让用户手动重新登录。
+//!
 //! 控制台接口（2026-12 从控制台前端 bundle 核对）：
 //!   GET /onexapi/common/spi/userInfo                     → userId / tenantId（未登录 403 + errorCode 10002）
 //!   GET /onexapi/common/spi/authUrl                      → 登录页地址（未登录也能调，返回字符串）
@@ -26,7 +32,7 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -42,6 +48,8 @@ const OWNER: &str = "maas";
 const VENDOR: &str = "MaaS";
 /// 应用内登录窗口的 label（不带进 capabilities.windows，避免远程页面拥有 IPC 权限）。
 pub const LOGIN_WINDOW: &str = "maas-login";
+/// 自动续期用的隐藏窗口 label（同样不带进 capabilities）。
+const RELOGIN_WINDOW: &str = "maas-relogin";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 
 // ---------------------------------------------------------------------------
@@ -59,6 +67,8 @@ struct Account {
     email: String,
     /// 发给 maas.antdigital.com 的 `Cookie` 头（只存本机 0600 文件，不出前端）。
     cookies: String,
+    /// 登录窗口的完整 cookie jar（JSON 数组，antdigital + alipay 域），用于静默续期。
+    sso_cookies: String,
     /// 用户手动粘贴的 Token Plan for Agent API Key（同样只在本机 0600 文件里，不回显全文）。
     api_key: String,
     saved_at: i64,
@@ -110,6 +120,7 @@ fn load_store() -> Store {
             login_name: text_of("loginName"),
             email: text_of("email"),
             cookies,
+            sso_cookies: text_of("ssoCookies"),
             api_key,
             saved_at: item.get("savedAt").and_then(Value::as_i64).unwrap_or(0),
             snapshot: item.get("snapshot").cloned().filter(|v| v.is_object()),
@@ -145,6 +156,7 @@ fn save_store(store: &Store) -> Result<(), String> {
             "loginName": a.login_name,
             "email": a.email,
             "cookies": a.cookies,
+            "ssoCookies": a.sso_cookies,
             "apiKey": a.api_key,
             "savedAt": a.saved_at,
             "snapshot": a.snapshot,
@@ -879,6 +891,12 @@ async fn get_with_cookie(cookies: &str, path: &str) -> Result<Value, ApiError> {
 }
 
 async fn get_with_cookie_timeout(cookies: &str, path: &str, timeout: Duration) -> Result<Value, ApiError> {
+    get_full(cookies, path, timeout).await.map(|(value, _)| value)
+}
+
+/// 发一个 GET，并顺带把响应里的 `Set-Cookie` 原样带回来（服务端若滑动续期
+/// `authorization`，调用方可以合并回账号 cookie）。
+async fn get_full(cookies: &str, path: &str, timeout: Duration) -> Result<(Value, Vec<String>), ApiError> {
     let response = client()
         .get(format!("{BASE}{path}"))
         .timeout(timeout)
@@ -893,6 +911,12 @@ async fn get_with_cookie_timeout(cookies: &str, path: &str, timeout: Duration) -
         .map_err(|error| ApiError::Failed(format!("网络请求失败：{error}")))?;
 
     let status = response.status().as_u16();
+    let set_cookies: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
     let text = response
         .text()
         .await
@@ -910,13 +934,87 @@ async fn get_with_cookie_timeout(cookies: &str, path: &str, timeout: Duration) -
     if let Some(error) = error_of(status, &value) {
         return Err(error);
     }
-    Ok(match value.get("data") {
+    let data = match value.get("data") {
         Some(data) => data.clone(),
         None => value,
-    })
+    };
+    Ok((data, set_cookies))
 }
 
-async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
+/// 把若干条 `Set-Cookie` 合并进现有的 `Cookie` 请求头字符串。
+/// 同名 cookie 覆盖旧值；带 `Max-Age=0`（或负值）的视为删除。没有新 cookie 时原样返回。
+fn merge_set_cookies(base: &str, set_cookies: &[String]) -> String {
+    if set_cookies.is_empty() {
+        return base.to_string();
+    }
+    let mut jar: Vec<(String, String)> = base
+        .split(';')
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect();
+    let mut changed = false;
+    for raw in set_cookies {
+        let mut segments = raw.split(';');
+        let Some(first) = segments.next() else {
+            continue;
+        };
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        let mut deleted = value.is_empty();
+        for attr in segments {
+            let attr = attr.trim();
+            if let Some((key, val)) = attr.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("max-age") {
+                    if let Ok(seconds) = val.trim().parse::<i64>() {
+                        if seconds <= 0 {
+                            deleted = true;
+                        }
+                    }
+                }
+            }
+        }
+        if deleted {
+            if let Some(index) = jar.iter().position(|(n, _)| n == name) {
+                jar.remove(index);
+                changed = true;
+            }
+            continue;
+        }
+        match jar.iter_mut().find(|(n, _)| n == name) {
+            Some((_, old)) => {
+                if old != value {
+                    *old = value.to_string();
+                    changed = true;
+                }
+            }
+            None => {
+                jar.push((name.to_string(), value.to_string()));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return base.to_string();
+    }
+    jar.into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+async fn fetch_snapshot(account: &Account) -> Result<(Value, String), ApiError> {
     let tenant = if account.tenant_id.is_empty() {
         account.uid.as_str()
     } else {
@@ -929,18 +1027,22 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
     let packages_path = format!("/api/v1/tenants/{tenant_segment}/credit/plan/packages");
 
     // 四个接口并发跑：模型市场清单偶发慢响应，不能让它拖住额度总览。
+    let timeout = Duration::from_secs(25);
     let (overview_result, packages_result, referral_result, models_result) = tokio::join!(
-        get_with_cookie(&account.cookies, &overview_path),
-        get_with_cookie(&account.cookies, &packages_path),
-        get_with_cookie(&account.cookies, "/api/v1/referral/summary"),
+        get_full(&account.cookies, &overview_path, timeout),
+        get_full(&account.cookies, &packages_path, timeout),
+        get_full(&account.cookies, "/api/v1/referral/summary", timeout),
         fetch_live_models(&account.cookies),
     );
 
     // 额度总览是主数据：失败（尤其是登录态失效）直接往上抛。
-    let overview_value = overview_result?;
+    let (overview_value, mut set_cookies) = overview_result?;
 
     let packages = match packages_result {
-        Ok(value) => packages_of(&value),
+        Ok((value, extra)) => {
+            set_cookies.extend(extra);
+            packages_of(&value)
+        }
         Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
         Err(ApiError::Failed(message)) => {
             warnings.push(format!("套餐包读取失败：{message}"));
@@ -949,7 +1051,10 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
     };
 
     let referral = match referral_result {
-        Ok(value) => referral_of(&value),
+        Ok((value, extra)) => {
+            set_cookies.extend(extra);
+            referral_of(&value)
+        }
         Err(ApiError::Unauthorized) => {
             warnings.push("邀请信息读取失败：登录态无权限".to_string());
             Value::Null
@@ -969,14 +1074,16 @@ async fn fetch_snapshot(account: &Account) -> Result<Value, ApiError> {
         }
     };
 
-    Ok(json!({
+    let merged_cookies = merge_set_cookies(&account.cookies, &set_cookies);
+    let snapshot = json!({
         "fetchedAt": crate::paths::now_ms(),
         "overview": overview_of(&overview_value),
         "packages": packages,
         "referral": referral,
         "models": models,
         "warnings": warnings,
-    }))
+    });
+    Ok((snapshot, merged_cookies))
 }
 
 /// 拉模型市场的公开清单。
@@ -1000,23 +1107,40 @@ async fn fetch_live_models(cookies: &str) -> Result<Vec<Value>, String> {
 // ---------------------------------------------------------------------------
 
 /// 拉取指定账号（缺省为当前账号）的额度与邀请信息。网络失败不清掉上次成功的快照。
-pub async fn refresh(account_id: Option<&str>) -> Value {
-    let mut store = load_store();
+/// 登录态过期（403）时，若保存了 SSO cookie jar 且有应用句柄，会先尝试隐藏窗口静默续期再重拉一次。
+pub async fn refresh(app: Option<&AppHandle>, account_id: Option<&str>) -> Value {
+    let initial = load_store();
     let target = match account_id {
         Some(id) if !id.is_empty() => id.to_string(),
-        _ => store.active.clone(),
+        _ => initial.active.clone(),
     };
     if target.is_empty() {
-        return state_of(&store);
+        return state_of(&initial);
     }
-    let Some(account) = store.accounts.iter().find(|a| a.id == target).cloned() else {
-        return state_of(&store);
+    let Some(mut account) = initial.accounts.iter().find(|a| a.id == target).cloned() else {
+        return state_of(&initial);
     };
 
-    let outcome = fetch_snapshot(&account).await;
+    let mut outcome = fetch_snapshot(&account).await;
+    let mut renewed = false;
+    if matches!(&outcome, Err(ApiError::Unauthorized)) {
+        if let Some(app) = app {
+            if try_silent_relogin(app, &account).await {
+                renewed = true;
+                // 静默续期会自己写 store（新 cookie / jar），重新读一份再拉数据。
+                let latest = load_store();
+                if let Some(fresh) = latest.accounts.iter().find(|a| a.id == target).cloned() {
+                    account = fresh;
+                    outcome = fetch_snapshot(&account).await;
+                }
+            }
+        }
+    }
+
+    let mut store = load_store();
     let now = crate::paths::now_ms();
     match outcome {
-        Ok(mut snapshot) => {
+        Ok((mut snapshot, merged_cookies)) => {
             // 模型清单拉取失败时沿用上一次成功的清单，别把模型区清空退回文档快照。
             let fresh_empty = snapshot
                 .get("models")
@@ -1038,6 +1162,10 @@ pub async fn refresh(account_id: Option<&str>) -> Value {
             }
             if let Some(slot) = store.accounts.iter_mut().find(|a| a.id == target) {
                 slot.snapshot = Some(snapshot);
+                // 服务端若在响应里续期/更新了 cookie（Set-Cookie），合并回账号文件。
+                if !merged_cookies.is_empty() && merged_cookies != slot.cookies {
+                    slot.cookies = merged_cookies;
+                }
                 slot.status = "ok".into();
                 slot.error.clear();
                 slot.checked_at = now;
@@ -1046,7 +1174,11 @@ pub async fn refresh(account_id: Option<&str>) -> Value {
         Err(ApiError::Unauthorized) => {
             if let Some(slot) = store.accounts.iter_mut().find(|a| a.id == target) {
                 slot.status = "unauthorized".into();
-                slot.error = "登录态已过期，请重新登录".into();
+                slot.error = if renewed {
+                    "自动续期后登录态仍无效，请重新登录".into()
+                } else {
+                    "登录态已过期，请重新登录".into()
+                };
                 slot.checked_at = now;
             }
         }
@@ -1157,8 +1289,144 @@ fn cookie_header_of(cookies: &[tauri::webview::Cookie<'static>]) -> String {
         .join("; ")
 }
 
+fn is_alipay_domain(domain: &str) -> bool {
+    let normalized = domain.trim_start_matches('.').to_ascii_lowercase();
+    ["alipay.com", "alipay.cn", "antgroup.com"]
+        .iter()
+        .any(|base| normalized == *base || normalized.ends_with(&format!(".{base}")))
+}
+
+/// 需要存进 cookie jar 的域：控制台自身 + 蚂蚁云 SSO（支付宝域）。
+fn is_sso_domain(domain: &str) -> bool {
+    is_antdigital_domain(domain) || is_alipay_domain(domain)
+}
+
+/// 把窗口的完整 cookie jar（只留 antdigital / alipay 域）序列化成 JSON 数组。
+/// 静默续期时再按字段重建后 `set_cookie` 回隐藏窗口。
+fn saved_jar_of(cookies: &[tauri::webview::Cookie<'static>]) -> String {
+    let now_seconds = crate::paths::now_ms() / 1000;
+    let entries: Vec<Value> = cookies
+        .iter()
+        .filter(|cookie| !cookie.name().is_empty() && !cookie.value().is_empty())
+        .filter(|cookie| is_sso_domain(cookie.domain().unwrap_or("")))
+        .filter(|cookie| cookie.expires_datetime().map(|dt| dt.unix_timestamp() > now_seconds).unwrap_or(true))
+        .map(|cookie| {
+            let same_site = match cookie.same_site() {
+                Some(tauri::webview::cookie::SameSite::Lax) => "lax",
+                Some(tauri::webview::cookie::SameSite::Strict) => "strict",
+                Some(tauri::webview::cookie::SameSite::None) => "none",
+                None => "",
+            };
+            json!({
+                "name": cookie.name(),
+                "value": cookie.value(),
+                "domain": cookie.domain().unwrap_or(""),
+                "path": cookie.path().unwrap_or("/"),
+                "secure": cookie.secure().unwrap_or(false),
+                "httpOnly": cookie.http_only().unwrap_or(false),
+                "sameSite": same_site,
+                "expires": cookie.expires_datetime().map(|dt| dt.unix_timestamp()),
+            })
+        })
+        .collect();
+    Value::Array(entries).to_string()
+}
+
+/// 按 JSON 数组里的字段重建一个可写回 WebView 的 cookie；字段不全就跳过。
+fn restored_cookie(entry: &Value) -> Option<tauri::webview::Cookie<'static>> {
+    let name = entry.get("name").and_then(Value::as_str)?;
+    let value = entry.get("value").and_then(Value::as_str)?;
+    let domain = entry.get("domain").and_then(Value::as_str)?;
+    if name.is_empty() || domain.is_empty() {
+        return None;
+    }
+    let path = entry
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("/");
+    // cookie crate 的 `domain()` 会剥掉一个前导点，而 wry 写回 WKWebView 时又直接用它当
+    // NSHTTPCookieDomain；只传 “alipay.com” 会被当成 host-only（不会发给 auth.cloud.alipay.com）。
+    // 这里多垫一个点：内部存 “..alipay.com”，wry 拿到的就是 “.alipay.com”（域 cookie）。
+    let dot_domain = format!("..{}", domain.trim_start_matches('.'));
+    let mut builder = tauri::webview::cookie::Cookie::build((name.to_string(), value.to_string()))
+        .domain(dot_domain)
+        .path(path.to_string())
+        .secure(entry.get("secure").and_then(Value::as_bool).unwrap_or(false))
+        .http_only(entry.get("httpOnly").and_then(Value::as_bool).unwrap_or(false));
+    match entry.get("sameSite").and_then(Value::as_str).unwrap_or("") {
+        "lax" => builder = builder.same_site(tauri::webview::cookie::SameSite::Lax),
+        "strict" => builder = builder.same_site(tauri::webview::cookie::SameSite::Strict),
+        "none" => builder = builder.same_site(tauri::webview::cookie::SameSite::None),
+        _ => {}
+    }
+    if let Some(seconds) = entry.get("expires").and_then(Value::as_i64) {
+        if let Ok(datetime) = tauri::webview::cookie::time::OffsetDateTime::from_unix_timestamp(seconds) {
+            builder = builder.expires(tauri::webview::cookie::Expiration::DateTime(datetime));
+        }
+    }
+    Some(builder.build())
+}
+
+/// 把当前 `Cookie` 请求头里的值覆盖到保存的 jar 上（同名覆盖；jar 里没有的补一条
+/// `maas.antdigital.com` 主机 cookie），保证 HTTP 侧拿到的最新值也会被注回窗口。
+fn jar_with_header(jar_json: &str, header: &str) -> Vec<Value> {
+    let parsed: Vec<Value> = serde_json::from_str::<Value>(jar_json)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let mut entries: Vec<Value> = parsed
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(is_sso_domain)
+                .unwrap_or(false)
+        })
+        .collect();
+    for part in header.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        // 同名 cookie 可能同时存在于多个域；优先改 antdigital 域名下那条。
+        let position = entries.iter().position(|entry| {
+            entry.get("name").and_then(Value::as_str) == Some(name)
+                && entry
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .map(is_antdigital_domain)
+                    .unwrap_or(false)
+        });
+        match position {
+            Some(index) => entries[index]["value"] = json!(value),
+            None => entries.push(json!({
+                "name": name,
+                "value": value,
+                "domain": "maas.antdigital.com",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+                "sameSite": "",
+                "expires": null,
+            })),
+        }
+    }
+    entries
+}
+
+/// 从窗口 cookie 列表同时拿到「请求头」和「完整 jar」。
+fn capture_cookies(cookies: &[tauri::webview::Cookie<'static>]) -> (String, String) {
+    (cookie_header_of(cookies), saved_jar_of(cookies))
+}
+
 /// 把 userInfo 与 cookie 写进账号 store（新增或更新），并把该账号设为当前账号。
-fn persist_login(user_info: &Value, cookies: String) -> Result<String, String> {
+fn persist_login(user_info: &Value, cookies: String, sso_cookies: String) -> Result<String, String> {
     let (uid, tenant_id, name, login_name, email) = identity_of(user_info);
     let id = if uid.is_empty() { tenant_id.clone() } else { uid.clone() };
     if id.is_empty() {
@@ -1170,6 +1438,9 @@ fn persist_login(user_info: &Value, cookies: String) -> Result<String, String> {
     match store.accounts.iter_mut().find(|a| a.id == id) {
         Some(slot) => {
             slot.cookies = cookies;
+            if !sso_cookies.is_empty() {
+                slot.sso_cookies = sso_cookies;
+            }
             slot.uid = uid;
             slot.tenant_id = tenant_id;
             if !name.is_empty() {
@@ -1194,6 +1465,7 @@ fn persist_login(user_info: &Value, cookies: String) -> Result<String, String> {
                 login_name,
                 email,
                 cookies,
+                sso_cookies,
                 api_key: String::new(),
                 saved_at: now,
                 snapshot: None,
@@ -1204,8 +1476,102 @@ fn persist_login(user_info: &Value, cookies: String) -> Result<String, String> {
         }
     }
     store.active = id.clone();
+    // 刚登录成功（手动或静默续期）：自动续期的冷却计数清零。
+    RELOGIN_ATTEMPTS.store(0, Ordering::SeqCst);
+    RELOGIN_LAST_MS.store(0, Ordering::SeqCst);
     save_store(&store)?;
     Ok(id)
+}
+
+// ---- 自动续期（隐藏 WebView 重走蚂蚁云 SSO）----------------------------------
+
+static RELOGIN_BUSY: AtomicBool = AtomicBool::new(false);
+static RELOGIN_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static RELOGIN_LAST_MS: AtomicI64 = AtomicI64::new(0);
+/// 一次应用运行里最多尝试几次自动续期，避免 SSO 也失效时反复开隐藏窗口。
+const RELOGIN_MAX_PER_RUN: u32 = 4;
+/// 两次自动续期尝试之间的最短间隔。
+const RELOGIN_COOLDOWN_MS: i64 = 3 * 60 * 1000;
+
+/// 登录态过期时，用保存的 cookie jar 开一个隐藏窗口重走蚂蚁云 SSO：
+/// 若支付宝侧的 SSO 会话还在，页面会自动跳回控制台并下发新的 `authorization`。
+async fn try_silent_relogin(app: &AppHandle, account: &Account) -> bool {
+    if account.sso_cookies.trim().is_empty() {
+        return false;
+    }
+    if RELOGIN_ATTEMPTS.load(Ordering::SeqCst) >= RELOGIN_MAX_PER_RUN {
+        return false;
+    }
+    let now = crate::paths::now_ms();
+    let last = RELOGIN_LAST_MS.load(Ordering::SeqCst);
+    if last != 0 && now - last < RELOGIN_COOLDOWN_MS {
+        return false;
+    }
+    if RELOGIN_BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    RELOGIN_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    RELOGIN_LAST_MS.store(now, Ordering::SeqCst);
+
+    let renewed = silent_relogin_inner(app, account).await;
+    RELOGIN_BUSY.store(false, Ordering::SeqCst);
+    renewed
+}
+
+async fn silent_relogin_inner(app: &AppHandle, account: &Account) -> bool {
+    if let Some(previous) = app.get_webview_window(RELOGIN_WINDOW) {
+        let _ = previous.destroy();
+    }
+    let Ok(url) = CONSOLE_URL.parse::<tauri::Url>() else {
+        return false;
+    };
+    let window = match WebviewWindowBuilder::new(app, RELOGIN_WINDOW, WebviewUrl::External(url))
+        .title("蚂蚁数科 MaaS 自动续期")
+        .inner_size(1120.0, 790.0)
+        .visible(false)
+        .build()
+    {
+        Ok(window) => window,
+        Err(_) => return false,
+    };
+
+    let entries = jar_with_header(&account.sso_cookies, &account.cookies);
+    for entry in entries.iter() {
+        if let Some(cookie) = restored_cookie(entry) {
+            let _ = window.set_cookie(cookie);
+        }
+    }
+    // 带着注入好的 cookie 重新进控制台，让 SPA 自己判断登录态并跳转 SSO。
+    if let Ok(url) = CONSOLE_URL.parse::<tauri::Url>() {
+        let _ = window.navigate(url);
+    }
+
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let Ok(list) = window.cookies() else {
+            continue;
+        };
+        let (header, jar) = capture_cookies(&list);
+        let has_authorization = header
+            .split(';')
+            .any(|part| part.trim_start().starts_with("authorization="));
+        if !has_authorization {
+            continue;
+        }
+        match get_with_cookie_timeout(&header, "/onexapi/common/spi/userInfo", Duration::from_secs(6)).await {
+            Ok(user_info) => {
+                let saved = persist_login(&user_info, header, jar).is_ok();
+                let _ = window.destroy();
+                return saved;
+            }
+            Err(_) => continue,
+        }
+    }
+    let _ = window.destroy();
+    false
 }
 
 /// 用户手动关闭登录窗口时的最后一搏：读窗口里现成的 cookie 再查一次 userInfo，
@@ -1215,15 +1581,15 @@ pub async fn finish_login_on_close(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LOGIN_WINDOW) else {
         return;
     };
-    let cookies = window
+    let (cookies, jar) = window
         .cookies()
-        .map(|list| cookie_header_of(&list))
+        .map(|list| capture_cookies(&list))
         .unwrap_or_default();
     if !cookies.is_empty() {
         if let Ok(user_info) =
             get_with_cookie_timeout(&cookies, "/onexapi/common/spi/userInfo", Duration::from_secs(6)).await
         {
-            if persist_login(&user_info, cookies).is_ok() {
+            if persist_login(&user_info, cookies, jar).is_ok() {
                 LOGIN_SAVED_ON_CLOSE.store(true, Ordering::SeqCst);
             }
         }
@@ -1247,9 +1613,9 @@ pub async fn poll_login(app: &AppHandle) -> Value {
         return json!({ "done": true, "status": "cancelled" });
     }
 
-    let cookies = match window.cookies() {
-        Ok(list) => cookie_header_of(&list),
-        Err(_) => String::new(),
+    let (cookies, jar) = match window.cookies() {
+        Ok(list) => capture_cookies(&list),
+        Err(_) => (String::new(), String::new()),
     };
     if cookies.is_empty() {
         return json!({ "done": false, "status": "pending" });
@@ -1264,7 +1630,7 @@ pub async fn poll_login(app: &AppHandle) -> Value {
         }
     };
 
-    if let Err(error) = persist_login(&user_info, cookies) {
+    if let Err(error) = persist_login(&user_info, cookies, jar) {
         if error.starts_with("userInfo 缺少账号标识") {
             return json!({ "done": false, "status": "pending", "message": error });
         }
@@ -1519,5 +1885,61 @@ mod tests {
         assert_eq!(live[1]["vendor"], "ACME");
         assert_eq!(live[1]["source"], "live");
         assert_eq!(live[1]["configured"], false);
+    }
+
+    #[test]
+    fn merge_set_cookies_updates_adds_and_deletes() {
+        let base = "a=1; authorization=old; b=2";
+        let merged = merge_set_cookies(
+            base,
+            &[
+                "authorization=new; Path=/; HttpOnly".to_string(),
+                "c=3; Path=/".to_string(),
+            ],
+        );
+        assert_eq!(merged, "a=1; authorization=new; b=2; c=3");
+        assert_eq!(merge_set_cookies(base, &[]), base);
+        assert_eq!(merge_set_cookies(base, &["a=1; Path=/".to_string()]), base);
+
+        let removed = merge_set_cookies(&merged, &["b=; Max-Age=0".to_string()]);
+        assert!(!removed.contains("b="));
+        assert!(removed.contains("authorization=new"));
+    }
+
+    #[test]
+    fn saved_jar_keeps_sso_domains_and_restores_cookie_fields() {
+        use tauri::webview::cookie::Cookie;
+        let list: Vec<Cookie<'static>> = vec![
+            Cookie::build(("authorization", "hmac-x"))
+                .domain(".antdigital.com")
+                .path("/")
+                .secure(true)
+                .http_only(true)
+                .build(),
+            Cookie::build(("ALIPAYJSESSIONID", "sso"))
+                .domain(".alipay.com")
+                .path("/")
+                .secure(true)
+                .http_only(true)
+                .build(),
+            Cookie::build(("track", "no")).domain(".example.com").path("/").build(),
+        ];
+        let (header, jar) = capture_cookies(&list);
+        assert!(header.contains("authorization=hmac-x"));
+        assert!(!header.contains("ALIPAYJSESSIONID"));
+        let entries: Vec<Value> = serde_json::from_str(&jar).unwrap();
+        assert_eq!(entries.len(), 2);
+        let restored = restored_cookie(&entries[1]).unwrap();
+        assert_eq!(restored.name(), "ALIPAYJSESSIONID");
+        // cookie 的 getter 剥一个点，内部是 “..alipay.com” → 给 WKWebView 的是 “.alipay.com”
+        assert_eq!(restored.domain(), Some(".alipay.com"));
+        assert_eq!(restored.secure(), Some(true));
+
+        let with_header = jar_with_header(&jar, "authorization=fresh; extra=1");
+        let auth = with_header.iter().find(|e| e["name"] == "authorization").unwrap();
+        assert_eq!(auth["value"], "fresh");
+        let extra = with_header.iter().find(|e| e["name"] == "extra").unwrap();
+        assert_eq!(extra["domain"], "maas.antdigital.com");
+        assert_eq!(with_header.len(), 3);
     }
 }
