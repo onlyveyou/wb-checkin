@@ -43,7 +43,7 @@ const BASE: &str = "https://maas.antdigital.com";
 const CONSOLE_URL: &str = "https://maas.antdigital.com/console/token-plan-agent";
 /// 推理端点（OpenAI 兼容，见官网 docs/quick-access）。
 pub const CHAT_URL: &str = "https://maas-api.antdigital.com/v1/chat/completions";
-/// 写进 WorkBuddy `models.json` 的归属标记（条目 id 形如 `maas/<模型 id>`）。
+/// 写进 WorkBuddy `models.json` 的归属标记（条目 id 就是模型名本身，不带前缀）。
 const OWNER: &str = "maas";
 const VENDOR: &str = "MaaS";
 /// 应用内登录窗口的 label（不带进 capabilities.windows，避免远程页面拥有 IPC 权限）。
@@ -235,7 +235,26 @@ fn state_of(store: &Store) -> Value {
 }
 
 pub fn state() -> Value {
-    state_of(&load_store())
+    let store = load_store();
+    migrate_legacy_entries(&store);
+    state_of(&store)
+}
+
+/// 1.10.x–1.11.0 写进 `models.json` 的条目 id 带 `maas/` 前缀，WorkBuddy 发给上游会
+/// 403 `Model not allowed`。发现旧条目就按已配置集合自动重写成裸模型名。
+fn migrate_legacy_entries(store: &Store) {
+    let prefix = format!("{OWNER}/");
+    let legacy = crate::models::channel_entry_ids(OWNER)
+        .iter()
+        .any(|id| id.starts_with(&prefix));
+    if !legacy {
+        return;
+    }
+    let configured = crate::models::channel_models(OWNER);
+    if configured.is_empty() {
+        return;
+    }
+    let _ = inject_ids(store, &configured);
 }
 
 // ---------------------------------------------------------------------------
@@ -734,7 +753,9 @@ fn inject_ids(store: &Store, ids: &[String]) -> Result<usize, String> {
         return Err("当前账号还没有保存 API Key。".to_string());
     }
     let pairs = pairs_for(store, ids);
-    crate::models::inject_channel(OWNER, VENDOR, CHAT_URL, &key, &pairs)
+    // 不写 `maas/` 前缀：WorkBuddy 会把条目 id 原样当作请求体的 `model`，
+    // 而 MaaS 只认裸模型名，带前缀会回 403 `Model not allowed`。
+    crate::models::inject_channel_plain(OWNER, VENDOR, CHAT_URL, &key, &pairs)
 }
 
 /// 保存（或清除）某个账号的 API Key。
@@ -827,10 +848,15 @@ pub fn config_model(model_id: &str, enabled: bool) -> Value {
             .to_string()
     };
     match inject_ids(&store, &ids) {
+        Ok(_) if enabled && !crate::models::channel_models(OWNER).iter().any(|item| item == id) => result_of(
+            &store,
+            false,
+            format!("WorkBuddy 里已有同名自定义模型「{id}」，为避免冲突没有写入；请先在 WorkBuddy 里删除或改名那个模型。"),
+        ),
         Ok(_) if enabled => result_of(
             &store,
             true,
-            format!("已把「{display}」配置到 WorkBuddy（模型 id：maas/{id}）。重启 WorkBuddy 后在模型列表里可见。"),
+            format!("已把「{display}」配置到 WorkBuddy（模型 id：{id}）。重启 WorkBuddy 后在模型列表里可见。"),
         ),
         Ok(_) if ids.is_empty() => result_of(&store, true, format!("已把「{display}」从 WorkBuddy 移除，MaaS 条目已清空。")),
         Ok(_) => result_of(&store, true, format!("已把「{display}」从 WorkBuddy 移除。")),
@@ -855,11 +881,19 @@ pub fn config_all() -> Value {
         return result_of(&store, false, "模型清单是空的，点右上角「刷新」后再试。");
     }
     match inject_ids(&store, &ids) {
-        Ok(count) => result_of(
-            &store,
-            true,
-            format!("已把 {count} 个 MaaS 模型配置到 WorkBuddy（全部使用当前账号保存的 API Key）。重启 WorkBuddy 后可见。"),
-        ),
+        Ok(count) => {
+            let skipped = ids.len().saturating_sub(count);
+            let tail = if skipped > 0 {
+                format!("；另有 {skipped} 个与已有自定义模型同名，为避免冲突已跳过")
+            } else {
+                String::new()
+            };
+            result_of(
+                &store,
+                true,
+                format!("已把 {count} 个 MaaS 模型配置到 WorkBuddy（全部使用当前账号保存的 API Key）{tail}。重启 WorkBuddy 后可见。"),
+            )
+        }
         Err(error) => result_of(&store, false, error),
     }
 }

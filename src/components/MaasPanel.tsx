@@ -810,8 +810,8 @@ export default function MaasPanel({
                 <div className="row-label">一键配置到 WorkBuddy</div>
                 <div className="row-hint">
                   把清单里的 {models.length} 个 Token Plan for Agent 可用对话模型都用当前账号保存的 API Key
-                  写进 WorkBuddy 的模型列表（id 形如 maas/模型名，端点 maas-api.antdigital.com/v1）。
-                  重启 WorkBuddy 后可见。
+                  写进 WorkBuddy 的模型列表（模型 id 即模型名，端点 maas-api.antdigital.com/v1；
+                  与已有自定义模型同名的会跳过）。重启 WorkBuddy 后可见。
                 </div>
               </div>
               <button

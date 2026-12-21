@@ -776,6 +776,44 @@ fn inject_channel_in(
     api_key: &str,
     models: &[(String, String)],
 ) -> Result<usize, String> {
+    inject_channel_with(path, owner, vendor, url, api_key, models, true)
+}
+
+/// 同 `inject_channel`，但条目的 `id` 直接用上游模型名、不加 `owner/` 前缀。
+///
+/// WorkBuddy 发请求时会把条目 `id` 原样当作请求体的 `model`；上游只认裸模型名、
+/// 见到 `owner/xxx` 会回 403 `Model not allowed` 时走这条路径。与其它条目同名
+/// （忽略大小写）的模型直接跳过：加后缀上游同样拒收，覆盖又会破坏用户自己的配置。
+pub fn inject_channel_plain(
+    owner: &str,
+    vendor: &str,
+    url: &str,
+    api_key: &str,
+    models: &[(String, String)],
+) -> Result<usize, String> {
+    inject_channel_plain_in(&models_path(), owner, vendor, url, api_key, models)
+}
+
+fn inject_channel_plain_in(
+    path: &Path,
+    owner: &str,
+    vendor: &str,
+    url: &str,
+    api_key: &str,
+    models: &[(String, String)],
+) -> Result<usize, String> {
+    inject_channel_with(path, owner, vendor, url, api_key, models, false)
+}
+
+fn inject_channel_with(
+    path: &Path,
+    owner: &str,
+    vendor: &str,
+    url: &str,
+    api_key: &str,
+    models: &[(String, String)],
+    prefixed: bool,
+) -> Result<usize, String> {
     if models.is_empty() {
         return Ok(0);
     }
@@ -822,11 +860,25 @@ fn inject_channel_in(
         let mut written = 0usize;
         let mut new_ids: Vec<String> = Vec::with_capacity(models.len());
         for (model_id, display) in models {
-            let mut id = format!("{owner}/{model_id}");
-            // 用户自己配过同名条目：不覆盖，也不跳过这一个模型 —— 加后缀区分。
-            while taken.contains(&id) {
-                id.push_str("~");
-            }
+            let id = if prefixed {
+                let mut id = format!("{owner}/{model_id}");
+                // 用户自己配过同名条目：不覆盖，也不跳过这一个模型 —— 加后缀区分。
+                while taken.contains(&id) {
+                    id.push('~');
+                }
+                id
+            } else {
+                // WorkBuddy 按 id 精确匹配（区分大小写），只有完全同名才需要让路。
+                let clean = model_id.trim();
+                if clean.is_empty()
+                    || clean.contains('/')
+                    || clean.chars().any(char::is_whitespace)
+                    || taken.contains(clean)
+                {
+                    continue;
+                }
+                clean.to_string()
+            };
             taken.insert(id.clone());
             new_ids.push(id.clone());
             kept.push(serde_json::json!({
@@ -971,6 +1023,15 @@ fn remove_channel_in(path: &Path, owner: &str) -> usize {
         return removed.len();
     }
     0
+}
+
+/// 这个渠道当前写在 `models.json` 里的原始 `id`（不剥前缀/后缀），判断要不要迁移旧条目用。
+pub fn channel_entry_ids(owner: &str) -> Vec<String> {
+    read_list(&models_path())
+        .iter()
+        .filter(|item| is_ours_channel(item, owner))
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect()
 }
 
 /// `models.json` 里这个渠道当前写了几条（界面显示用）。
@@ -1261,6 +1322,32 @@ mod tests {
         assert_eq!(channel_models_in(&path, "maas"), vec!["a".to_string(), "b".to_string()]);
         assert_eq!(channel_models_in(&path, "croli"), vec!["glm-5".to_string()]);
         assert!(channel_models_in(&path, "nobody").is_empty());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn channel_plain_inject_writes_bare_ids_and_skips_namesakes() {
+        let path = temp_models(json!([
+            {"id": "deepseek-chat", "name": "自己的", "url": "https://api.deepseek.com/v1/chat/completions"},
+            {"id": "GLM-5.2", "name": "自己的 GLM", "url": "https://ark.example/v3"},
+            {"id": "maas/old-model", "name": "旧条目", "url": "https://maas-api.antdigital.com/v1/chat/completions", "wbCheckinOwner": "maas"}
+        ]));
+        let url = "https://maas-api.antdigital.com/v1/chat/completions";
+        let models = vec![
+            ("deepseek-v4".to_string(), "DeepSeek V4".to_string()),
+            ("deepseek-chat".to_string(), "DeepSeek Chat".to_string()),
+            ("glm-5.2".to_string(), "GLM-5.2".to_string()),
+        ];
+        assert_eq!(inject_channel_plain_in(&path, "maas", "MaaS", url, "sk", &models).unwrap(), 2);
+        let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 4, "自己的 2 条 + 裸 id 的 2 条");
+        assert!(items.iter().any(|item| item["id"] == json!("deepseek-chat") && item["name"] == json!("自己的")));
+        assert!(items.iter().any(|item| item["id"] == json!("GLM-5.2") && item["name"] == json!("自己的 GLM")));
+        assert!(items.iter().any(|item| item["id"] == json!("deepseek-v4") && item["wbCheckinOwner"] == json!("maas")));
+        assert!(items.iter().any(|item| item["id"] == json!("glm-5.2")), "仅大小写不同可以共存（WorkBuddy 精确匹配 id）");
+        assert!(!items.iter().any(|item| item["id"] == json!("maas/old-model")), "旧的前缀条目被摘掉");
+        assert_eq!(channel_models_in(&path, "maas"), vec!["deepseek-v4".to_string(), "glm-5.2".to_string()]);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
