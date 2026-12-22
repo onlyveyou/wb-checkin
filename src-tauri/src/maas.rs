@@ -242,33 +242,81 @@ pub fn state() -> Value {
 
 /// 1.10.x–1.11.0 写进 `models.json` 的条目 id 带 `maas/` 前缀，WorkBuddy 发给上游会
 /// 403 `Model not allowed`。发现旧条目就按已配置集合自动重写成裸模型名。
-/// 1.11.1 及更早版本写出的条目没有上下文/输出上限字段（WorkBuddy 会按约 200K 的
-/// 默认压缩窗口处理），快照里已经有这些元数据时也顺手重写补上。
+/// 旧版本写出的条目还缺上下文/输出上限、图片能力与思考档位配置（WorkBuddy 会按约
+/// 200K 的默认压缩窗口运行、思考强度也用不了），快照里已经有对应元数据时一并重写补上。
 fn migrate_legacy_entries(store: &Store) {
     let configured = crate::models::channel_models(OWNER);
     if configured.is_empty() {
         return;
     }
     let prefix = format!("{OWNER}/");
-    let legacy = crate::models::channel_entry_ids(OWNER)
+    let entries = crate::models::channel_entries(OWNER);
+    let legacy = entries.iter().any(|item| {
+        item.get("id")
+            .and_then(Value::as_str)
+            .map(|id| id.starts_with(&prefix))
+            .unwrap_or(false)
+    });
+    let stale = entries
         .iter()
-        .any(|id| id.starts_with(&prefix));
-    let missing_limits = crate::models::channel_entries(OWNER)
-        .iter()
-        .any(|item| item.get("maxInputTokens").is_none());
-    if !legacy && !(missing_limits && snapshot_has_model_limits(store)) {
+        .any(|item| !entry_matches_snapshot(store, item));
+    if !legacy && !stale {
         return;
     }
     let _ = inject_ids(store, &configured);
 }
 
-fn snapshot_has_model_limits(store: &Store) -> bool {
-    active_account(store)
+/// `models.json` 里这个渠道的条目与当前快照里的模型元数据是否一致。
+/// 只比较快照里确实有的字段，快照没有（例如刷新失败沿用旧清单）时不算过期，
+/// 避免每次打开面板都无意义地重写文件。
+fn entry_matches_snapshot(store: &Store, entry: &Value) -> bool {
+    let Some(id) = entry.get("id").and_then(Value::as_str) else {
+        return true;
+    };
+    let Some(snapshot_model) = active_account(store)
         .and_then(|account| account.snapshot.as_ref())
         .and_then(|snapshot| snapshot.get("models"))
         .and_then(Value::as_array)
-        .map(|models| models.iter().any(|item| item.get("maxInputTokens").is_some()))
-        .unwrap_or(false)
+        .and_then(|models| {
+            models.iter().find(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .map(|value| value.eq_ignore_ascii_case(id))
+                    .unwrap_or(false)
+            })
+        })
+    else {
+        return true;
+    };
+    if let Some(want) = snapshot_model.get("maxInputTokens").and_then(Value::as_u64) {
+        if entry.get("maxInputTokens").and_then(Value::as_u64) != Some(want) {
+            return false;
+        }
+    }
+    if let Some(want) = snapshot_model.get("maxOutputTokens").and_then(Value::as_u64) {
+        if entry.get("maxOutputTokens").and_then(Value::as_u64) != Some(want) {
+            return false;
+        }
+    }
+    if let Some(want) = snapshot_model.get("supportsImages").and_then(Value::as_bool) {
+        if entry.get("supportsImages").and_then(Value::as_bool).unwrap_or(false) != want {
+            return false;
+        }
+    }
+    let reasoning = model_reasoning_of(Some(snapshot_model), id);
+    let want_reasoning = snapshot_model
+        .get("supportsReasoning")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| id.to_ascii_lowercase().starts_with("deepseek"));
+    if entry.get("supportsReasoning").and_then(Value::as_bool).unwrap_or(false) != want_reasoning {
+        return false;
+    }
+    if let Some(config) = reasoning {
+        if entry.get("reasoning") != Some(&config) {
+            return false;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -591,11 +639,14 @@ fn live_models_of(value: &Value) -> Vec<Value> {
             .filter(|value| *value > 0.0)
             .map(|value| value as u64);
         let supports_images = live_item_supports_images(item);
+        let supports_reasoning = live_item_supports_thinking(item)
+            && id.to_ascii_lowercase().starts_with("deepseek");
         let mut model = json!({
             "id": id,
             "name": if name.is_empty() { id.clone() } else { name },
             "provider": first_str(item, &["provider", "vendor", "brand"]),
             "supportsImages": supports_images,
+            "supportsReasoning": supports_reasoning,
         });
         if let Some(limit) = context_length {
             model["maxInputTokens"] = json!(limit);
@@ -603,9 +654,50 @@ fn live_models_of(value: &Value) -> Vec<Value> {
         if let Some(limit) = max_output {
             model["maxOutputTokens"] = json!(limit);
         }
+        if supports_reasoning {
+            model["reasoning"] = deepseek_reasoning_spec();
+        }
         out.push(model);
     }
     out
+}
+
+/// 模型市场条目声明了思考参数（`enable_thinking` / `thinking_budget`）就算支持思考控制。
+fn live_item_supports_thinking(item: &Value) -> bool {
+    item.get("supportedParametersDefaultValue")
+        .and_then(Value::as_object)
+        .map(|params| params.contains_key("enable_thinking") || params.contains_key("thinking_budget"))
+        .unwrap_or(false)
+}
+
+/// DeepSeek V4.1 系列支持 low / high / max 三档思考强度，默认 high（思考很久）。
+/// 这里把默认档位调成 low 让日常对话更快，同时保留 high / max 供 WorkBuddy 里切换；
+/// 不开放「关闭思考」，避免不支持的参数组合被上游拒收。
+fn deepseek_reasoning_spec() -> Value {
+    json!({
+        "canDisableThinking": false,
+        "defaultEffort": "low",
+        "supportedEfforts": ["low", "high", "max"]
+    })
+}
+
+/// 快照里该模型应写入的 `reasoning` 配置：优先用快照显式声明的能力；
+/// 1.11.2 及更早版本拉到的旧快照没有该字段时，DeepSeek 系列按支持思考处理，
+/// 这样旧快照也能在升级后把思考档位配置补进已有条目。
+fn model_reasoning_of(item: Option<&Value>, id: &str) -> Option<Value> {
+    let item = item?;
+    let supported = item
+        .get("supportsReasoning")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| id.to_ascii_lowercase().starts_with("deepseek"));
+    if !supported {
+        return None;
+    }
+    Some(
+        item.get("reasoning")
+            .cloned()
+            .unwrap_or_else(deepseek_reasoning_spec),
+    )
 }
 
 /// 模型市场清单里的图片输入能力：优先看 `tagList` 的 INPUT_TYPE（有就只看它），
@@ -738,6 +830,12 @@ fn catalog_view(store: &Store, configured: &[String]) -> Vec<Value> {
             if let Some(image) = item.get("supportsImages") {
                 view["supportsImages"] = image.clone();
             }
+            if let Some(reasoning) = item.get("supportsReasoning") {
+                view["supportsReasoning"] = reasoning.clone();
+            }
+            if let Some(config) = item.get("reasoning") {
+                view["reasoning"] = config.clone();
+            }
             out.push(view);
         }
     }
@@ -800,6 +898,7 @@ fn specs_for(store: &Store, ids: &[String]) -> Vec<crate::models::ChannelSpec> {
                     .and_then(Value::as_u64)
                     .filter(|value| *value > 0)
             };
+            let reasoning = model_reasoning_of(item, id);
             crate::models::ChannelSpec {
                 id: id.clone(),
                 name,
@@ -809,6 +908,8 @@ fn specs_for(store: &Store, ids: &[String]) -> Vec<crate::models::ChannelSpec> {
                     .and_then(|item| item.get("supportsImages"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                supports_reasoning: reasoning.is_some(),
+                reasoning,
             }
         })
         .collect()
@@ -1297,6 +1398,8 @@ pub async fn refresh(app: Option<&AppHandle>, account_id: Option<&str>) -> Value
         }
     }
     let _ = save_store(&store);
+    // 刷新拿到新快照后（上下文 / 图片 / 思考档位元数据可能刚补齐），立即把旧条目同步一次。
+    migrate_legacy_entries(&store);
     state_of(&store)
 }
 
@@ -1908,6 +2011,10 @@ mod tests {
                     "typeList": ["VISUAL_UNDERSTANDING", "TEXT_GENERATE", "CODE_GENERATE"],
                     "contextLength": "1000000",
                     "maxTokens": 384000,
+                    "supportedParametersDefaultValue": {
+                        "enable_thinking": { "enable": false, "defaultValue": null },
+                        "thinking_budget": { "enable": false, "defaultValue": null }
+                    },
                     "tagList": [
                         { "type": "OUTPUT_TYPE", "key": "TEXT", "value": "文本" },
                         { "type": "INPUT_TYPE", "key": "TEXT", "value": "文本" },
@@ -1952,6 +2059,10 @@ mod tests {
         assert_eq!(out[0]["provider"], "DeepSeek");
         assert_eq!(out[0]["maxInputTokens"], json!(1_000_000));
         assert_eq!(out[0]["maxOutputTokens"], json!(384_000));
+        assert_eq!(out[0]["supportsReasoning"], json!(true));
+        assert_eq!(out[0]["reasoning"]["defaultEffort"], json!("low"));
+        assert_eq!(out[0]["reasoning"]["supportedEfforts"], json!(["low", "high", "max"]));
+        assert_eq!(out[0]["reasoning"]["canDisableThinking"], json!(false));
         assert_eq!(out[0]["supportsImages"], json!(true));
 
         // 裸数组（旧结构，没有 buyTypes/tagList）也能解析，按名字排除非对话模型。
@@ -2017,7 +2128,13 @@ mod tests {
                         "provider": "DeepSeek",
                         "maxInputTokens": 1000000,
                         "maxOutputTokens": 384000,
-                        "supportsImages": true
+                        "supportsImages": true,
+                        "supportsReasoning": true,
+                        "reasoning": {
+                            "canDisableThinking": false,
+                            "defaultEffort": "low",
+                            "supportedEfforts": ["low", "high", "max"]
+                        }
                     },
                     { "id": "glm-5.4", "name": "GLM 5.4", "provider": "Zhipu" }
                 ]
@@ -2030,9 +2147,58 @@ mod tests {
         assert_eq!(specs[0].max_input_tokens, Some(1_000_000));
         assert_eq!(specs[0].max_output_tokens, Some(384_000));
         assert!(specs[0].supports_images);
+        assert!(specs[0].supports_reasoning);
+        assert_eq!(
+            specs[0].reasoning,
+            Some(json!({
+                "canDisableThinking": false,
+                "defaultEffort": "low",
+                "supportedEfforts": ["low", "high", "max"]
+            }))
+        );
         assert_eq!(specs[1].max_input_tokens, None);
         assert_eq!(specs[1].max_output_tokens, None);
         assert!(!specs[1].supports_images);
+        assert!(!specs[1].supports_reasoning);
+        assert!(specs[1].reasoning.is_none());
+    }
+
+    #[test]
+    fn entry_matches_snapshot_flags_missing_reasoning_config() {
+        let mut store = Store { accounts: vec![], active: "a1".into() };
+        store.accounts.push(Account {
+            id: "a1".into(),
+            snapshot: Some(json!({
+                "models": [{
+                    "id": "deepseek-v4.1-flash-1214",
+                    "maxInputTokens": 1000000,
+                    "supportsReasoning": true,
+                    "reasoning": {
+                        "canDisableThinking": false,
+                        "defaultEffort": "low",
+                        "supportedEfforts": ["low", "high", "max"]
+                    }
+                }]
+            })),
+            ..Default::default()
+        });
+        let bare = json!({
+            "id": "deepseek-v4.1-flash-1214",
+            "maxInputTokens": 1000000,
+            "supportsReasoning": false
+        });
+        assert!(!entry_matches_snapshot(&store, &bare));
+        let ready = json!({
+            "id": "deepseek-v4.1-flash-1214",
+            "maxInputTokens": 1000000,
+            "supportsReasoning": true,
+            "reasoning": {
+                "canDisableThinking": false,
+                "defaultEffort": "low",
+                "supportedEfforts": ["low", "high", "max"]
+            }
+        });
+        assert!(entry_matches_snapshot(&store, &ready));
     }
 
     #[test]

@@ -764,6 +764,10 @@ pub struct ChannelSpec {
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub supports_images: bool,
+    /// 是否启用思考档位；开启后 WorkBuddy 才会向该模型发送 `reasoning_effort`。
+    pub supports_reasoning: bool,
+    /// 写进条目的 `reasoning` 对象（`defaultEffort` / `supportedEfforts` / `canDisableThinking`）。
+    pub reasoning: Option<Value>,
 }
 
 impl ChannelSpec {
@@ -774,6 +778,8 @@ impl ChannelSpec {
             max_input_tokens: None,
             max_output_tokens: None,
             supports_images: false,
+            supports_reasoning: false,
+            reasoning: None,
         }
     }
 }
@@ -919,7 +925,7 @@ fn inject_channel_with(
                 "apiKey": api_key,
                 "supportsToolCall": true,
                 "supportsImages": spec.supports_images,
-                "supportsReasoning": false,
+                "supportsReasoning": spec.supports_reasoning,
                 "useCustomProtocol": false,
                 LOCAL_OWNER_FIELD: owner,
             });
@@ -928,6 +934,11 @@ fn inject_channel_with(
             }
             if let Some(limit) = spec.max_output_tokens {
                 entry["maxOutputTokens"] = serde_json::json!(limit);
+            }
+            if spec.supports_reasoning {
+                if let Some(reasoning) = &spec.reasoning {
+                    entry["reasoning"] = reasoning.clone();
+                }
             }
             kept.push(entry);
             written += 1;
@@ -1062,21 +1073,12 @@ fn remove_channel_in(path: &Path, owner: &str) -> usize {
     0
 }
 
-/// 这个渠道当前写在 `models.json` 里的原始 `id`（不剥前缀/后缀），判断要不要迁移旧条目用。
-pub fn channel_entry_ids(owner: &str) -> Vec<String> {
-    read_list(&models_path())
-        .iter()
-        .filter(|item| is_ours_channel(item, owner))
-        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect()
-}
-
 /// `models.json` 里这个渠道当前写了几条（界面显示用）。
 pub fn channel_count(owner: &str) -> usize {
     channel_count_in(&models_path(), owner)
 }
 
-/// `models.json` 里这个渠道当前写着的原始条目（迁移时判断有没有上下文/输出上限）。
+/// `models.json` 里这个渠道当前写着的原始条目（迁移时对照快照元数据判断要不要重写）。
 pub fn channel_entries(owner: &str) -> Vec<Value> {
     read_list(&models_path())
         .into_iter()
@@ -1385,6 +1387,12 @@ mod tests {
                 max_input_tokens: Some(1_000_000),
                 max_output_tokens: Some(384_000),
                 supports_images: true,
+                supports_reasoning: true,
+                reasoning: Some(json!({
+                    "canDisableThinking": false,
+                    "defaultEffort": "low",
+                    "supportedEfforts": ["low", "high", "max"]
+                })),
             },
             ChannelSpec::plain("deepseek-chat", "DeepSeek Chat"),
             ChannelSpec::plain("glm-5.2", "GLM-5.2"),
@@ -1402,9 +1410,15 @@ mod tests {
         assert_eq!(v4["maxInputTokens"], json!(1_000_000));
         assert_eq!(v4["maxOutputTokens"], json!(384_000));
         assert_eq!(v4["supportsImages"], json!(true));
+        assert_eq!(v4["supportsReasoning"], json!(true));
+        assert_eq!(v4["reasoning"]["defaultEffort"], json!("low"));
+        assert_eq!(v4["reasoning"]["supportedEfforts"], json!(["low", "high", "max"]));
+        assert_eq!(v4["reasoning"]["canDisableThinking"], json!(false));
         let plain_entry = items.iter().find(|item| item["id"] == json!("glm-5.2")).unwrap();
         assert!(plain_entry.get("maxInputTokens").is_none(), "无元数据的渠道不凭空写上限");
         assert_eq!(plain_entry["supportsImages"], json!(false));
+        assert_eq!(plain_entry["supportsReasoning"], json!(false));
+        assert!(plain_entry.get("reasoning").is_none(), "不启用思考的条目不写 reasoning");
         assert_eq!(channel_models_in(&path, "maas"), vec!["deepseek-v4".to_string(), "glm-5.2".to_string()]);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

@@ -475,7 +475,9 @@ export default function MaasPanel({
               const meta = accountMeta(account);
               const statusHint =
                 account.status === "unauthorized"
-                  ? "登录态已过期，需要重新登录"
+                  ? account.hasApiKey
+                    ? "登录信息已过期（不影响 API Key 使用）"
+                    : "登录态已过期，需要重新登录"
                   : account.status === "error"
                     ? `刷新失败：${account.error || "未知错误"}`
                     : account.snapshot
@@ -507,7 +509,7 @@ export default function MaasPanel({
                   <span className={`pill${account.hasApiKey ? " ok" : ""}`}>
                     {account.hasApiKey ? "已存 Key" : "未存 Key"}
                   </span>
-                  {account.status === "unauthorized" && (
+                  {account.status === "unauthorized" && !account.hasApiKey && (
                     <span className="pill danger">需重新登录</span>
                   )}
                   <button
@@ -619,14 +621,16 @@ export default function MaasPanel({
             <h2>额度与剩余</h2>
             <span className="sub">
               {activeAccount?.status === "unauthorized"
-                ? "登录态已过期"
+                ? activeHasKey
+                  ? "登录信息已过期 · 显示上次快照"
+                  : "登录态已过期"
                 : snapshot
                   ? `更新于 ${formatTime(snapshot.fetchedAt)}`
                   : "尚未刷新"}
             </span>
           </div>
           <div className="panel settings">
-            {activeAccount?.status === "unauthorized" && (
+            {activeAccount?.status === "unauthorized" && !activeHasKey && (
               <div className="row">
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="row-label">登录态已失效</div>
@@ -927,7 +931,9 @@ export default function MaasPanel({
               <div className="row">
                 <div className="row-hint">
                   {activeAccount?.status === "unauthorized"
-                    ? "登录态失效，重新登录后可见邀请信息。"
+                    ? activeHasKey
+                      ? "登录信息已过期；API Key 仍可使用，重新登录后可查看邀请信息。"
+                      : "登录态失效，重新登录后可见邀请信息。"
                     : "还没有邀请信息，点右上角「刷新」拉取。"}
                 </div>
               </div>

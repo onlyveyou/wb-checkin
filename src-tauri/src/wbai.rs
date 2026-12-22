@@ -1069,22 +1069,109 @@ fn probe_file() -> PathBuf {
     data_dir().join("probe.json")
 }
 
-fn read_probe_cache() -> HashMap<String, Value> {
-    fs::read_to_string(probe_file())
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .map(|object| object.into_iter().collect())
+fn active_account_id() -> String {
+    let store = read_store();
+    current_entry(&store)
+        .and_then(|entry| entry.get("id").and_then(Value::as_str))
+        .map(str::to_string)
         .unwrap_or_default()
 }
 
+/// 解析探测缓存文件。新格式是 `{ "version": 2, "accounts": { "<账号id>": { 模型: 结论 } } }`；
+/// 旧格式只有一层 `{ 模型: 结论 }`，全部归到 `legacy_owner`（当前账号）名下。
+fn probe_accounts_of(raw: &Value, legacy_owner: &str) -> serde_json::Map<String, Value> {
+    if let Some(accounts) = raw.get("accounts").and_then(Value::as_object) {
+        return accounts.clone();
+    }
+    if let Some(object) = raw.as_object() {
+        let legacy = object
+            .values()
+            .any(|value| value.get("ok").is_some() || value.get("status").is_some());
+        if legacy && !legacy_owner.is_empty() {
+            let mut accounts = serde_json::Map::new();
+            accounts.insert(legacy_owner.to_string(), Value::Object(object.clone()));
+            return accounts;
+        }
+    }
+    serde_json::Map::new()
+}
+
+fn read_probe_accounts() -> serde_json::Map<String, Value> {
+    let raw = fs::read_to_string(probe_file())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    probe_accounts_of(&raw, &active_account_id())
+}
+
+fn probe_cache_of(accounts: &serde_json::Map<String, Value>, account_id: &str) -> HashMap<String, Value> {
+    accounts
+        .get(account_id)
+        .and_then(Value::as_object)
+        .map(|object| object.clone().into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// 当前账号的探测结论（按模型 id 索引）。缓存按账号隔离：切到别的账号再切回来，
+/// 原来账号的「用量已用完 + resetAt」还在，恢复倒计时不会丢。
+fn read_probe_cache() -> HashMap<String, Value> {
+    let account_id = active_account_id();
+    if account_id.is_empty() {
+        return HashMap::new();
+    }
+    probe_cache_of(&read_probe_accounts(), &account_id)
+}
+
+/// 把某个模型的一条结论写到指定账号名下（自动路由场景：失败的是当前账号，
+/// 但「使用中」随后会切到下一个账号，不能按写入时的当前账号归属）。
+fn write_probe_for(account_id: &str, model: &str, verdict: Value) {
+    if account_id.is_empty() || ensure_dir().is_err() {
+        return;
+    }
+    let mut accounts = read_probe_accounts();
+    let mut map = probe_cache_of(&accounts, account_id);
+    map.insert(model.to_string(), verdict);
+    accounts.insert(
+        account_id.to_string(),
+        serde_json::to_value(map).unwrap_or(Value::Null),
+    );
+    write_probe_accounts(&accounts);
+}
+
 fn write_probe_cache(map: &HashMap<String, Value>) {
+    let account_id = active_account_id();
+    if account_id.is_empty() || ensure_dir().is_err() {
+        return;
+    }
+    let mut accounts = read_probe_accounts();
+    accounts.insert(
+        account_id,
+        serde_json::to_value(map).unwrap_or(Value::Null),
+    );
+    write_probe_accounts(&accounts);
+}
+
+fn write_probe_accounts(accounts: &serde_json::Map<String, Value>) {
     if ensure_dir().is_err() {
         return;
     }
-    if let Ok(text) = serde_json::to_string_pretty(map) {
+    let payload = json!({ "version": 2, "accounts": Value::Object(accounts.clone()) });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
         let _ = paths::write_private(&probe_file(), &text);
     }
+}
+
+/// 只清掉某个被移除账号的探测结论，不动其它账号的缓存。
+fn remove_probe_account(account_id: &str) {
+    let mut accounts = read_probe_accounts();
+    if accounts.remove(account_id).is_none() {
+        return;
+    }
+    if accounts.is_empty() {
+        let _ = fs::remove_file(probe_file());
+        return;
+    }
+    write_probe_accounts(&accounts);
 }
 
 /// 把上游错误归成面板能直说的几档。
@@ -2029,8 +2116,7 @@ pub fn switch_account(id: &str) -> Result<Value, String> {
         .ok_or_else(|| "这个账号不在本机登录列表里".to_string())?;
     store.current = Some(id.to_string());
     write_store(&store)?;
-    // 探测结论按模型名缓存，换账号后「账号不支持」的判定可能变化，清掉重测。
-    let _ = fs::remove_file(probe_file());
+    // 探测结论按「账号 + 模型」隔离缓存，切换账号不清缓存：切回来时原来的恢复倒计时还在。
     log_line(&format!("切换账号：{who}"));
     Ok(account())
 }
@@ -2099,7 +2185,7 @@ pub fn set_auto_route(enabled: bool) -> Result<Value, String> {
 }
 
 /// 自动路由成功后把「使用中」切到真正出字的账号：后续请求直接走它，不用每次再
-/// 把已经空了的号试一遍。探测缓存按当前账号的口径算，换号后清掉重测。
+/// 把已经空了的号试一遍。探测缓存按账号隔离，切换时不用清空。
 fn auto_switch_to(candidate: &RouteCandidate) {
     let mut store = read_store();
     if !store
@@ -2110,11 +2196,8 @@ fn auto_switch_to(candidate: &RouteCandidate) {
         return;
     }
     store.current = Some(candidate.id.clone());
-    match write_store(&store) {
-        Ok(()) => {
-            let _ = fs::remove_file(probe_file());
-        }
-        Err(error) => log_line(&format!("自动路由写回当前账号失败：{error}")),
+    if let Err(error) = write_store(&store) {
+        log_line(&format!("自动路由写回当前账号失败：{error}"));
     }
 }
 
@@ -2260,7 +2343,7 @@ pub fn remove_account(id: &str) -> Value {
         log_line(&format!("移除账号失败：{error}"));
         return account();
     }
-    let _ = fs::remove_file(probe_file());
+    remove_probe_account(id);
     log_line(&format!("移除账号 {id}"));
     account()
 }
@@ -2800,6 +2883,19 @@ async fn chat(request: Request<Incoming>) -> Response<Body> {
                 // 撞限反推：6004 + resetAt 是「这个号在这个模型上到上限了」的信号，
                 // 当场回查当天该模型已用的条数，记为额度样本（旁路异步，不阻塞请求）。
                 if let Some(reset) = reset_at_ms(&failure.text) {
+                    // 同时把这个账号的恢复倒计时写进它自己的探测缓存：就算自动路由
+                    // 随后切到别的账号，切回这个号时模型行仍能看到剩余时间。
+                    write_probe_for(
+                        &candidate.id,
+                        &model,
+                        json!({
+                            "ok": false,
+                            "status": "quota",
+                            "error": "用量已用完",
+                            "resetAt": reset,
+                            "at": paths::now_ms(),
+                        }),
+                    );
                     let account = json!({
                         "id": candidate.id.clone(),
                         "label": candidate_label(candidate),
@@ -3466,6 +3562,32 @@ mod tests {
         assert_eq!(reset_at_ms(r#"{"resetAt":1000}"#), None);
         assert_eq!(reset_at_ms(r#"{"msg":"no field"}"#), None);
         assert_eq!(reset_at_ms("not json"), None);
+    }
+
+    #[test]
+    fn probe_cache_is_isolated_per_account_and_migrates_legacy() {
+        // 旧格式（按模型名平铺）归到当前账号，不影响其它账号。
+        let legacy = json!({
+            "deepseek-v4.1-flash": { "ok": false, "status": "quota", "resetAt": 123 }
+        });
+        let accounts = probe_accounts_of(&legacy, "a1");
+        assert_eq!(
+            probe_cache_of(&accounts, "a1")["deepseek-v4.1-flash"]["resetAt"],
+            json!(123)
+        );
+        assert!(probe_cache_of(&accounts, "a2").is_empty());
+
+        // 新格式：A 账号的恢复时间与 B 账号的可用结论互不覆盖。
+        let stored = json!({
+            "version": 2,
+            "accounts": {
+                "a1": { "m": { "ok": false, "status": "quota", "resetAt": 456 } },
+                "a2": { "m": { "ok": true, "status": "ok" } }
+            }
+        });
+        let accounts = probe_accounts_of(&stored, "a2");
+        assert_eq!(probe_cache_of(&accounts, "a1")["m"]["resetAt"], json!(456));
+        assert_eq!(probe_cache_of(&accounts, "a2")["m"]["ok"], json!(true));
     }
 
     #[test]
