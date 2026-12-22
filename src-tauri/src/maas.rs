@@ -242,19 +242,33 @@ pub fn state() -> Value {
 
 /// 1.10.x–1.11.0 写进 `models.json` 的条目 id 带 `maas/` 前缀，WorkBuddy 发给上游会
 /// 403 `Model not allowed`。发现旧条目就按已配置集合自动重写成裸模型名。
+/// 1.11.1 及更早版本写出的条目没有上下文/输出上限字段（WorkBuddy 会按约 200K 的
+/// 默认压缩窗口处理），快照里已经有这些元数据时也顺手重写补上。
 fn migrate_legacy_entries(store: &Store) {
-    let prefix = format!("{OWNER}/");
-    let legacy = crate::models::channel_entry_ids(OWNER)
-        .iter()
-        .any(|id| id.starts_with(&prefix));
-    if !legacy {
-        return;
-    }
     let configured = crate::models::channel_models(OWNER);
     if configured.is_empty() {
         return;
     }
+    let prefix = format!("{OWNER}/");
+    let legacy = crate::models::channel_entry_ids(OWNER)
+        .iter()
+        .any(|id| id.starts_with(&prefix));
+    let missing_limits = crate::models::channel_entries(OWNER)
+        .iter()
+        .any(|item| item.get("maxInputTokens").is_none());
+    if !legacy && !(missing_limits && snapshot_has_model_limits(store)) {
+        return;
+    }
     let _ = inject_ids(store, &configured);
+}
+
+fn snapshot_has_model_limits(store: &Store) -> bool {
+    active_account(store)
+        .and_then(|account| account.snapshot.as_ref())
+        .and_then(|snapshot| snapshot.get("models"))
+        .and_then(Value::as_array)
+        .map(|models| models.iter().any(|item| item.get("maxInputTokens").is_some()))
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -570,13 +584,47 @@ fn live_models_of(value: &Value) -> Vec<Value> {
             continue;
         }
         let name = first_str(item, &["displayName", "name"]);
-        out.push(json!({
+        let context_length = number_of(item, &["contextLength", "context_length"])
+            .filter(|value| *value > 0.0)
+            .map(|value| value as u64);
+        let max_output = number_of(item, &["maxTokens", "maxCompletionTokens", "max_output_tokens"])
+            .filter(|value| *value > 0.0)
+            .map(|value| value as u64);
+        let supports_images = live_item_supports_images(item);
+        let mut model = json!({
             "id": id,
             "name": if name.is_empty() { id.clone() } else { name },
             "provider": first_str(item, &["provider", "vendor", "brand"]),
-        }));
+            "supportsImages": supports_images,
+        });
+        if let Some(limit) = context_length {
+            model["maxInputTokens"] = json!(limit);
+        }
+        if let Some(limit) = max_output {
+            model["maxOutputTokens"] = json!(limit);
+        }
+        out.push(model);
     }
     out
+}
+
+/// 模型市场清单里的图片输入能力：优先看 `tagList` 的 INPUT_TYPE（有就只看它），
+/// 没有再看 `typeList` 是否含 VISUAL_UNDERSTANDING。
+fn live_item_supports_images(item: &Value) -> bool {
+    if let Some(tags) = item.get("tagList").and_then(Value::as_array) {
+        let inputs: Vec<&str> = tags
+            .iter()
+            .filter(|tag| tag.get("type").and_then(Value::as_str) == Some("INPUT_TYPE"))
+            .filter_map(|tag| tag.get("key").and_then(Value::as_str))
+            .collect();
+        if !inputs.is_empty() {
+            return inputs.contains(&"IMAGE");
+        }
+    }
+    item.get("typeList")
+        .and_then(Value::as_array)
+        .map(|types| types.iter().any(|kind| kind.as_str() == Some("VISUAL_UNDERSTANDING")))
+        .unwrap_or(false)
 }
 
 /// 模型市场条目能不能当对话模型用：优先看 `tagList` 里的 OUTPUT_TYPE
@@ -671,7 +719,7 @@ fn catalog_view(store: &Store, configured: &[String]) -> Vec<Value> {
                 .or_else(|| item.get("provider").and_then(Value::as_str).filter(|value| !value.is_empty()))
                 .unwrap_or("MaaS")
                 .to_string();
-            out.push(model_view(
+            let mut view = model_view(
                 &id,
                 name,
                 &vendor,
@@ -680,7 +728,17 @@ fn catalog_view(store: &Store, configured: &[String]) -> Vec<Value> {
                 doc.map(|entry| entry.scene).unwrap_or(""),
                 "live",
                 configured_set.contains(&id.to_ascii_lowercase()),
-            ));
+            );
+            if let Some(limit) = item.get("maxInputTokens") {
+                view["maxInputTokens"] = limit.clone();
+            }
+            if let Some(limit) = item.get("maxOutputTokens") {
+                view["maxOutputTokens"] = limit.clone();
+            }
+            if let Some(image) = item.get("supportsImages") {
+                view["supportsImages"] = image.clone();
+            }
+            out.push(view);
         }
     }
 
@@ -719,25 +777,39 @@ fn result_of(store: &Store, ok: bool, message: impl Into<String>) -> Value {
     json!({ "ok": ok, "message": message.into(), "state": state_of(store) })
 }
 
-/// 把一串模型 id 补成 `(id, 展示名)`：展示名取当前目录里的名字，找不到就用 id 本身。
-fn pairs_for(store: &Store, ids: &[String]) -> Vec<(String, String)> {
+/// 把一串模型 id 补成写进 `models.json` 的完整规格：展示名、上下文/输出上限、
+/// 图片输入能力都从当前目录（实时清单快照）里取，找不到就只用 id 本身。
+fn specs_for(store: &Store, ids: &[String]) -> Vec<crate::models::ChannelSpec> {
     let configured: Vec<String> = ids.to_vec();
     let catalog = catalog_view(store, &configured);
     ids.iter()
         .map(|id| {
-            let name = catalog
-                .iter()
-                .find(|item| {
-                    item.get("id")
-                        .and_then(Value::as_str)
-                        .map(|value| value.eq_ignore_ascii_case(id))
-                        .unwrap_or(false)
-                })
+            let item = catalog.iter().find(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .map(|value| value.eq_ignore_ascii_case(id))
+                    .unwrap_or(false)
+            });
+            let name = item
                 .and_then(|item| item.get("name").and_then(Value::as_str))
                 .filter(|value| !value.is_empty())
                 .unwrap_or(id.as_str())
                 .to_string();
-            (id.clone(), name)
+            let limit = |key: &str| {
+                item.and_then(|item| item.get(key))
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
+            };
+            crate::models::ChannelSpec {
+                id: id.clone(),
+                name,
+                max_input_tokens: limit("maxInputTokens"),
+                max_output_tokens: limit("maxOutputTokens"),
+                supports_images: item
+                    .and_then(|item| item.get("supportsImages"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }
         })
         .collect()
 }
@@ -752,10 +824,10 @@ fn inject_ids(store: &Store, ids: &[String]) -> Result<usize, String> {
     if key.is_empty() {
         return Err("当前账号还没有保存 API Key。".to_string());
     }
-    let pairs = pairs_for(store, ids);
+    let specs = specs_for(store, ids);
     // 不写 `maas/` 前缀：WorkBuddy 会把条目 id 原样当作请求体的 `model`，
     // 而 MaaS 只认裸模型名，带前缀会回 403 `Model not allowed`。
-    crate::models::inject_channel_plain(OWNER, VENDOR, CHAT_URL, &key, &pairs)
+    crate::models::inject_channel_plain(OWNER, VENDOR, CHAT_URL, &key, &specs)
 }
 
 /// 保存（或清除）某个账号的 API Key。
@@ -1834,7 +1906,13 @@ mod tests {
                     "provider": "DeepSeek",
                     "buyTypes": ["BY_AMOUNT", "BY_CREDIT"],
                     "typeList": ["VISUAL_UNDERSTANDING", "TEXT_GENERATE", "CODE_GENERATE"],
-                    "tagList": text_tag
+                    "contextLength": "1000000",
+                    "maxTokens": 384000,
+                    "tagList": [
+                        { "type": "OUTPUT_TYPE", "key": "TEXT", "value": "文本" },
+                        { "type": "INPUT_TYPE", "key": "TEXT", "value": "文本" },
+                        { "type": "INPUT_TYPE", "key": "IMAGE", "value": "图像" }
+                    ]
                 },
                 {
                     "uniqueId": "modelservice-image",
@@ -1872,6 +1950,9 @@ mod tests {
         assert_eq!(out[0]["id"], "deepseek-v4.1-flash-1214");
         assert_eq!(out[0]["name"], "DeepSeek-V4.1-Flash-1214");
         assert_eq!(out[0]["provider"], "DeepSeek");
+        assert_eq!(out[0]["maxInputTokens"], json!(1_000_000));
+        assert_eq!(out[0]["maxOutputTokens"], json!(384_000));
+        assert_eq!(out[0]["supportsImages"], json!(true));
 
         // 裸数组（旧结构，没有 buyTypes/tagList）也能解析，按名字排除非对话模型。
         let arr = live_models_of(&json!([
@@ -1881,6 +1962,8 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["id"], "glm-5.4");
         assert_eq!(arr[0]["name"], "GLM 5.4");
+        assert!(arr[0].get("maxInputTokens").is_none(), "没声明上下文时不要编一个");
+        assert_eq!(arr[0]["supportsImages"], json!(false));
         assert!(live_models_of(&json!({})).is_empty());
     }
 
@@ -1919,6 +2002,37 @@ mod tests {
         assert_eq!(live[1]["vendor"], "ACME");
         assert_eq!(live[1]["source"], "live");
         assert_eq!(live[1]["configured"], false);
+    }
+
+    #[test]
+    fn specs_for_carries_context_output_and_image_flags() {
+        let mut store = Store { accounts: vec![], active: "a1".into() };
+        store.accounts.push(Account {
+            id: "a1".into(),
+            snapshot: Some(json!({
+                "models": [
+                    {
+                        "id": "deepseek-v4.1-flash-1214",
+                        "name": "DeepSeek-V4.1-Flash-1214",
+                        "provider": "DeepSeek",
+                        "maxInputTokens": 1000000,
+                        "maxOutputTokens": 384000,
+                        "supportsImages": true
+                    },
+                    { "id": "glm-5.4", "name": "GLM 5.4", "provider": "Zhipu" }
+                ]
+            })),
+            ..Default::default()
+        });
+        let specs = specs_for(&store, &["deepseek-v4.1-flash-1214".to_string(), "glm-5.4".to_string()]);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(specs[0].max_input_tokens, Some(1_000_000));
+        assert_eq!(specs[0].max_output_tokens, Some(384_000));
+        assert!(specs[0].supports_images);
+        assert_eq!(specs[1].max_input_tokens, None);
+        assert_eq!(specs[1].max_output_tokens, None);
+        assert!(!specs[1].supports_images);
     }
 
     #[test]

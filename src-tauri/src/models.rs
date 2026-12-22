@@ -754,6 +754,30 @@ fn is_ours_channel(item: &Value, owner: &str) -> bool {
     item.get(LOCAL_OWNER_FIELD).and_then(Value::as_str) == Some(owner)
 }
 
+/// 写进 `models.json` 的一条模型：除了 id / 展示名，还可以带上上游声明的
+/// 上下文与输出上限、图片输入能力。留空的字段不写，WorkBuddy 会按「跟随
+/// 供应商默认」处理（自定义模型上下文缺省只有约 200K 的自动压缩窗口）。
+#[derive(Debug, Clone)]
+pub struct ChannelSpec {
+    pub id: String,
+    pub name: String,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub supports_images: bool,
+}
+
+impl ChannelSpec {
+    pub fn plain(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            max_input_tokens: None,
+            max_output_tokens: None,
+            supports_images: false,
+        }
+    }
+}
+
 /// 把某个远端渠道的模型写进 `models.json`（覆盖上一轮同名渠道的条目）。
 ///
 /// `models` 是上游 `/v1/models` 给出的 `(id, 显示名)`。空清单直接返回 0 且
@@ -776,7 +800,11 @@ fn inject_channel_in(
     api_key: &str,
     models: &[(String, String)],
 ) -> Result<usize, String> {
-    inject_channel_with(path, owner, vendor, url, api_key, models, true)
+    let specs: Vec<ChannelSpec> = models
+        .iter()
+        .map(|(id, display)| ChannelSpec::plain(id.clone(), display.clone()))
+        .collect();
+    inject_channel_with(path, owner, vendor, url, api_key, &specs, true)
 }
 
 /// 同 `inject_channel`，但条目的 `id` 直接用上游模型名、不加 `owner/` 前缀。
@@ -789,7 +817,7 @@ pub fn inject_channel_plain(
     vendor: &str,
     url: &str,
     api_key: &str,
-    models: &[(String, String)],
+    models: &[ChannelSpec],
 ) -> Result<usize, String> {
     inject_channel_plain_in(&models_path(), owner, vendor, url, api_key, models)
 }
@@ -800,7 +828,7 @@ fn inject_channel_plain_in(
     vendor: &str,
     url: &str,
     api_key: &str,
-    models: &[(String, String)],
+    models: &[ChannelSpec],
 ) -> Result<usize, String> {
     inject_channel_with(path, owner, vendor, url, api_key, models, false)
 }
@@ -811,7 +839,7 @@ fn inject_channel_with(
     vendor: &str,
     url: &str,
     api_key: &str,
-    models: &[(String, String)],
+    models: &[ChannelSpec],
     prefixed: bool,
 ) -> Result<usize, String> {
     if models.is_empty() {
@@ -859,7 +887,9 @@ fn inject_channel_with(
 
         let mut written = 0usize;
         let mut new_ids: Vec<String> = Vec::with_capacity(models.len());
-        for (model_id, display) in models {
+        for spec in models {
+            let model_id = &spec.id;
+            let display = &spec.name;
             let id = if prefixed {
                 let mut id = format!("{owner}/{model_id}");
                 // 用户自己配过同名条目：不覆盖，也不跳过这一个模型 —— 加后缀区分。
@@ -881,18 +911,25 @@ fn inject_channel_with(
             };
             taken.insert(id.clone());
             new_ids.push(id.clone());
-            kept.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "id": id,
                 "name": display,
                 "vendor": vendor,
                 "url": url,
                 "apiKey": api_key,
                 "supportsToolCall": true,
-                "supportsImages": false,
+                "supportsImages": spec.supports_images,
                 "supportsReasoning": false,
                 "useCustomProtocol": false,
                 LOCAL_OWNER_FIELD: owner,
-            }));
+            });
+            if let Some(limit) = spec.max_input_tokens {
+                entry["maxInputTokens"] = serde_json::json!(limit);
+            }
+            if let Some(limit) = spec.max_output_tokens {
+                entry["maxOutputTokens"] = serde_json::json!(limit);
+            }
+            kept.push(entry);
             written += 1;
         }
 
@@ -1037,6 +1074,14 @@ pub fn channel_entry_ids(owner: &str) -> Vec<String> {
 /// `models.json` 里这个渠道当前写了几条（界面显示用）。
 pub fn channel_count(owner: &str) -> usize {
     channel_count_in(&models_path(), owner)
+}
+
+/// `models.json` 里这个渠道当前写着的原始条目（迁移时判断有没有上下文/输出上限）。
+pub fn channel_entries(owner: &str) -> Vec<Value> {
+    read_list(&models_path())
+        .into_iter()
+        .filter(|item| is_ours_channel(item, owner))
+        .collect()
 }
 
 fn channel_count_in(path: &Path, owner: &str) -> usize {
@@ -1334,9 +1379,15 @@ mod tests {
         ]));
         let url = "https://maas-api.antdigital.com/v1/chat/completions";
         let models = vec![
-            ("deepseek-v4".to_string(), "DeepSeek V4".to_string()),
-            ("deepseek-chat".to_string(), "DeepSeek Chat".to_string()),
-            ("glm-5.2".to_string(), "GLM-5.2".to_string()),
+            ChannelSpec {
+                id: "deepseek-v4".to_string(),
+                name: "DeepSeek V4".to_string(),
+                max_input_tokens: Some(1_000_000),
+                max_output_tokens: Some(384_000),
+                supports_images: true,
+            },
+            ChannelSpec::plain("deepseek-chat", "DeepSeek Chat"),
+            ChannelSpec::plain("glm-5.2", "GLM-5.2"),
         ];
         assert_eq!(inject_channel_plain_in(&path, "maas", "MaaS", url, "sk", &models).unwrap(), 2);
         let list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1347,6 +1398,13 @@ mod tests {
         assert!(items.iter().any(|item| item["id"] == json!("deepseek-v4") && item["wbCheckinOwner"] == json!("maas")));
         assert!(items.iter().any(|item| item["id"] == json!("glm-5.2")), "仅大小写不同可以共存（WorkBuddy 精确匹配 id）");
         assert!(!items.iter().any(|item| item["id"] == json!("maas/old-model")), "旧的前缀条目被摘掉");
+        let v4 = items.iter().find(|item| item["id"] == json!("deepseek-v4")).unwrap();
+        assert_eq!(v4["maxInputTokens"], json!(1_000_000));
+        assert_eq!(v4["maxOutputTokens"], json!(384_000));
+        assert_eq!(v4["supportsImages"], json!(true));
+        let plain_entry = items.iter().find(|item| item["id"] == json!("glm-5.2")).unwrap();
+        assert!(plain_entry.get("maxInputTokens").is_none(), "无元数据的渠道不凭空写上限");
+        assert_eq!(plain_entry["supportsImages"], json!(false));
         assert_eq!(channel_models_in(&path, "maas"), vec!["deepseek-v4".to_string(), "glm-5.2".to_string()]);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
