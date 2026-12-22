@@ -1419,3 +1419,20 @@ export interface MaasLoginPoll {
   message?: string;
   state?: MaasState;
 }
+
+/** 软件内更新：检查更新清单的结果 */
+export interface UpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  /** 新版本号，仅 available 时有值 */
+  version?: string;
+  /** 更新说明（latest.json 的 notes） */
+  notes?: string | null;
+  pubDate?: string | null;
+}
+
+/** 更新包下载进度 */
+export interface UpdateProgress {
+  downloaded: number;
+  total?: number | null;
+}

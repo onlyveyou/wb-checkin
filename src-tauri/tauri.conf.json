@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "WB-Checkin",
-  "version": "1.11.3",
+  "version": "1.12.0",
   "identifier": "com.wbcheckin.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -56,6 +56,18 @@
       "webviewInstallMode": {
         "type": "embedBootstrapper",
         "silent": true
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUxOUE1QjdGODQwNDRBQgpSV1NyUkVENHQ2VVpCYnVFR3NjYitaWW1DaUIyVCswbkM3UC9Wc1U5TWtCSFJoVDZpdzdFREtFcgo=",
+      "endpoints": [
+        "https://github.com/onlyveyou/wb-checkin/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

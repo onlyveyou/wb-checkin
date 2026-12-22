@@ -18,6 +18,7 @@ import type {
   SwitchPreflight,
   SysMetrics,
   UsageSummary,
+  UpdateInfo,
   WorkbuddyQuota,
 } from "./types";
 import AccountRow from "./components/AccountRow";
@@ -33,6 +34,7 @@ import CroliPanel from "./components/CroliPanel";
 import MaasPanel from "./components/MaasPanel";
 import WbaiPanel from "./components/WbaiPanel";
 import SwitchDialog from "./components/SwitchDialog";
+import UpdateDialog from "./components/UpdateDialog";
 import PermissionGuide from "./components/PermissionGuide";
 import { channelTab } from "./components/ErrorList";
 import { PushToast, type PushItem } from "./components/PushToast";
@@ -290,6 +292,38 @@ export default function App() {
   const isWindows = ax?.platform === "windows";
   /** 授权期间的轮询句柄。用户勾完系统设置那一刻我们要知道。 */
   const axPollRef = useRef<number | null>(null);
+
+  /** 软件内更新：当前版本、最近一次检查结果、弹层开关。 */
+  const [appVersion, setAppVersion] = useState("");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateOpen, setUpdateOpen] = useState(false);
+
+  // 启动后静默检查一次更新：有新版只在侧栏底部亮出提示，不打断当前操作。
+  useEffect(() => {
+    let alive = true;
+    api
+      .updateAppVersion()
+      .then((version) => {
+        if (alive) {
+          setAppVersion(version);
+        }
+      })
+      .catch(() => undefined);
+    const timer = window.setTimeout(() => {
+      api
+        .updateCheck()
+        .then((info) => {
+          if (alive) {
+            setUpdateInfo(info);
+          }
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   // 传给子组件的回调要稳定，否则会反复触发依赖它的 effect
   const showError = useCallback((text: string) => setBanner({ kind: "danger", text }), []);
@@ -1215,7 +1249,28 @@ export default function App() {
           ))}
         </div>
 
-        <div className="side-foot">关闭窗口不退出 · 常驻菜单栏</div>
+        <div className="side-foot">
+          <button
+            type="button"
+            className={`side-update${updateInfo?.available ? " has-new" : ""}`}
+            onClick={() => setUpdateOpen(true)}
+            title={
+              updateInfo?.available
+                ? `发现新版本 v${updateInfo.version ?? ""}，点击查看`
+                : "检查更新"
+            }
+          >
+            <span>{updateInfo?.available ? "发现新版本" : "检查更新"}</span>
+            <span className="side-update-ver">
+              {updateInfo?.available && updateInfo.version
+                ? `v${updateInfo.version}`
+                : appVersion
+                  ? `v${appVersion}`
+                  : ""}
+            </span>
+          </button>
+          <div>关闭窗口不退出 · 常驻菜单栏</div>
+        </div>
       </aside>
 
       <div className="main">
@@ -1942,6 +1997,15 @@ export default function App() {
             setBanner({ kind: "ok", text });
             await refresh().catch(() => undefined);
           }}
+        />
+      )}
+
+      {updateOpen && (
+        <UpdateDialog
+          currentVersion={appVersion || updateInfo?.currentVersion || ""}
+          initialInfo={updateInfo}
+          onInfo={setUpdateInfo}
+          onClose={() => setUpdateOpen(false)}
         />
       )}
 

@@ -1,6 +1,6 @@
 [package]
 name = "wb-checkin"
-version = "1.11.3"
+version = "1.12.0"
 description = "WB 签到 —— WorkBuddy / CodeBuddy 多账号每日自动签到"
 authors = ["you"]
 edition = "2021"
@@ -34,6 +34,9 @@ base64 = "0.22"
 # PKCE 的 code_challenge 用 S256，sha2 已在依赖树里（reqwest 的 rustls 带），
 # 显式声明只为把它固定住，不引入新的编译单元。
 sha2 = "0.10"
+# 软件内更新：签名校验、下载、替换安装包（见 update.rs 的代理兜底与进度事件）。
+# 锁 =2.9.0：与当前 tauri 2.11.5 / reqwest 0.12 配套，避免连带升级整棵 Tauri 依赖树。
+tauri-plugin-updater = { version = "=2.9.0" }
 # 菜单栏两行标题要绕过 Tauri 的 set_title 直接设 NSAttributedString，
 # 只用到 objc2 的 msg_send，不引入整套 objc2-app-kit（它已在依赖树里）。
 # libc 同样只在 macOS 用：内存/磁盘/网卡读数调 mach 的 host_statistics64、

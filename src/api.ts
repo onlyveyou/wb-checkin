@@ -67,6 +67,7 @@ import type {
   MaasActionResult,
   MaasLoginPoll,
   MaasState,
+  UpdateInfo,
 } from "./types";
 
 export const listAccounts = () => invoke<Account[]>("list_accounts");
@@ -679,3 +680,16 @@ export const maasConfigModel = (modelId: string, enabled: boolean) =>
 
 /** 一键把清单里的全部对话模型配置到 WorkBuddy */
 export const maasConfigAll = () => invoke<MaasActionResult>("maas_config_all");
+
+// ---------------------------------------------------------------------------
+// 软件内更新
+// ---------------------------------------------------------------------------
+
+/** 当前应用版本 */
+export const updateAppVersion = () => invoke<string>("update_app_version");
+
+/** 检查 GitHub Release 上的 latest.json：无新版本时 available 为 false */
+export const updateCheck = () => invoke<UpdateInfo>("update_check");
+
+/** 下载并安装更新，成功后命令内部重启应用 */
+export const updateInstall = () => invoke<void>("update_install");

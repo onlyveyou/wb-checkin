@@ -581,13 +581,19 @@ scripts/bump-version.sh 0.14.7 --dry-run  # 只看会改什么，不落盘
 
 > 脚本依赖 CHANGELOG 里的 `## [未发布]` 标记来定位插入点。缺这个标记会报错并回滚 —— 发布后别把它删掉。
 
+软件内更新（Tauri updater）：客户端读取 Release 里的 `latest.json`（`releases/latest/download/latest.json`），下载后用内置的 minisign 公钥验签再安装。发版时必须带签名：
+
+- macOS 构建设置 `TAURI_SIGNING_PRIVATE_KEY=<私钥内容>`（私钥不进仓库；Windows CI 用同名 GitHub Secret），构建会额外产出 `WB-Checkin.app.tar.gz` 与 `.sig`
+- Windows 工作流用同一把私钥给 NSIS 安装包签名，上传 `*.exe` 与 `*.exe.sig`
+- 两边都出包后，用 `scripts/make-latest-json.py --version <版本> --mac-tar <*.app.tar.gz> --mac-sig <*.sig> --win-sig <*.exe.sig>` 生成清单（说明自动取自 CHANGELOG），连同 dmg、macOS 更新包及签名一起上传到同一 Release
+
 发布顺序：
 
 1. 填 `CHANGELOG.md` 里新版本的条目
-2. `npm run app:build` 构建 → `scripts/make-dmg.sh <版本>` 出 dmg
+2. 带 `TAURI_SIGNING_PRIVATE_KEY` 构建 → `scripts/make-dmg.sh <版本>` 出 dmg
 3. 提交并 push 到 `main` —— `verify-windows` 自动跑一遍 Windows 编译（`--no-bundle`，只编译不打包、不产出安装包）
 4. 绿了再打标签 `git tag -a v<版本> -m "..."` 并 `git push origin v<版本>`，触发 `build-windows` 产出 NSIS 安装包并自动挂到 Release
-5. `gh release edit` 写说明、`gh release upload` 传 dmg（CI 只挂 `*.exe`，dmg 必须手动上传）
+5. `gh release edit` 写说明、`gh release upload` 传 dmg、`WB-Checkin.app.tar.gz`（含 `.sig`）与 `latest.json`（CI 只挂 `*.exe` 与 `*.exe.sig`，其余必须手动上传）
 
 **先验证再打标签**：标签是对外可见的，编译失败时不该已经存在一个公开的坏版本。
 

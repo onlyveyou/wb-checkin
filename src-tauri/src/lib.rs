@@ -42,9 +42,12 @@ mod quota;
 mod store;
 mod switch;
 mod sysmon;
+// 软件内更新：检查 / 下载 / 签名校验 / 替换安装。
+mod update;
 mod wbai;
 
 use serde_json::{json, Value};
+use update::{update_app_version, update_check, update_install};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -2512,6 +2515,7 @@ fn tray_icon_event(tray: &TrayIcon, event: TrayIconEvent) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let _ = paths::ensure_private_dir(&paths::data_dir());
             // 界面树 dump 可能上千行，别放在主线程里拖慢启动。
@@ -2717,6 +2721,9 @@ pub fn run() {
             maas_set_api_key,
             maas_config_model,
             maas_config_all,
+            update_app_version,
+            update_check,
+            update_install,
             popover_hide,
             popover_open_main,
             popover_resize,
