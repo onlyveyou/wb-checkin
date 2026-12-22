@@ -298,7 +298,11 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
 
-  // 启动后静默检查一次更新：有新版只在侧栏底部亮出提示，不打断当前操作。
+  /** 本次运行中用户点过「稍后」的版本号；同一版本不再自动弹窗（侧栏入口仍保留）。 */
+  const dismissedUpdateRef = useRef<string | null>(null);
+
+  // 自动检查更新：启动 1.5 秒后查一次，之后每 4 小时复查（常驻菜单栏一直运行）。
+  // 发现新版本且不是刚点过「稍后」的版本时，主动弹出升级提示；检查失败静默忽略。
   useEffect(() => {
     let alive = true;
     api
@@ -309,19 +313,28 @@ export default function App() {
         }
       })
       .catch(() => undefined);
-    const timer = window.setTimeout(() => {
+
+    const check = () => {
       api
         .updateCheck()
         .then((info) => {
-          if (alive) {
-            setUpdateInfo(info);
+          if (!alive) {
+            return;
+          }
+          setUpdateInfo(info);
+          if (info.available && info.version && dismissedUpdateRef.current !== info.version) {
+            setUpdateOpen(true);
           }
         })
         .catch(() => undefined);
-    }, 1500);
+    };
+
+    const timer = window.setTimeout(check, 1500);
+    const interval = window.setInterval(check, 4 * 60 * 60 * 1000);
     return () => {
       alive = false;
       window.clearTimeout(timer);
+      window.clearInterval(interval);
     };
   }, []);
 
@@ -2005,7 +2018,13 @@ export default function App() {
           currentVersion={appVersion || updateInfo?.currentVersion || ""}
           initialInfo={updateInfo}
           onInfo={setUpdateInfo}
-          onClose={() => setUpdateOpen(false)}
+          onClose={() => {
+            // 点「稍后」/关闭时记下这个版本：本次运行不再自动打断，侧栏入口仍可手动打开
+            if (updateInfo?.available && updateInfo.version) {
+              dismissedUpdateRef.current = updateInfo.version;
+            }
+            setUpdateOpen(false);
+          }}
         />
       )}
 
