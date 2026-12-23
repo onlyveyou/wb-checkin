@@ -890,9 +890,9 @@ export default function MegaseekPanel({
             <div className="row">
               <div className="row-hint" style={{ maxWidth: "none" }}>
                 免费档只有 deepseek-v4.1-flash 这一个模型（官网公开目录）；上下文上限取控制台
-                limits.context_tokens，缺失时按官网 200K 兜底。官网未声明输出上限、图片输入与思考档位，
-                条目按基础对话模型写入（支持工具调用）。写入的条目带 wbCheckinOwner=megaseek 标记，
-                移除 / 清 Key / 删账号时会自动摘掉，不影响你自己加的模型。
+                limits.context_tokens，缺失时按官网 200K 兜底。实测支持工具调用与图片输入；官网未声明
+                输出上限与思考档位（模型内部有推理但无档位参数），条目按上述能力写入。写入的条目带
+                wbCheckinOwner=megaseek 标记，移除 / 清 Key / 删账号时会自动摘掉，不影响你自己加的模型。
               </div>
             </div>
           </div>

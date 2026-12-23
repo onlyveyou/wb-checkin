@@ -576,10 +576,12 @@ fn specs_for(store: &Store, ids: &[String]) -> Vec<crate::models::ChannelSpec> {
             id: MODEL_ID.to_string(),
             name: MODEL_NAME.to_string(),
             max_input_tokens: Some(context),
-            // 官网只公布 200K 上下文与每日额度，输出上限 / 图片 / 思考档位未声明，
-            // 先按基础对话模型写；后续实测确认后再补（migrate_entries 会自动重写旧条目）。
+            // 官网只公布 200K 上下文与每日额度；输出上限未声明，留空交给默认值。
+            // 思考档位未声明（模型内部有 reasoning_tokens，但不返回 reasoning_content、无档位参数），
+            // 保持 supports_reasoning=false（migrate_entries 会在规格变化时自动重写旧条目）。
             max_output_tokens: None,
-            supports_images: false,
+            // 实测 2026-12-23：传 image_url 纯蓝 8x8 PNG 正确答「蓝色」，prompt_tokens 上涨，确认视觉可用。
+            supports_images: true,
             supports_reasoning: false,
             reasoning: None,
         })
