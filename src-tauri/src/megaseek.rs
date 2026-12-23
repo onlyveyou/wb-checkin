@@ -1242,10 +1242,15 @@ pub fn open_login(app: &AppHandle) -> Result<Value, String> {
     let url: tauri::Url = LOGIN_URL
         .parse()
         .map_err(|error| format!("登录地址无效：{error}"))?;
+    // 必须用 incognito（macOS 上是 nonPersistentDataStore，Windows 上是 InPrivate）：
+    // 主窗口与登录窗默认共享同一个 WebView cookie 存储，之前登录过的账号会话还在里面，
+    // 再次点「添加账号」打开登录页会直接带着旧会话跳 dashboard，轮询立刻认出旧账号并关窗，
+    // 根本进不到邮箱/密码页。用独立的临时数据存储，每次登录都是干净会话，关窗即丢弃。
     WebviewWindowBuilder::new(app, LOGIN_WINDOW, WebviewUrl::External(url))
         .title("登录 MegaSeek")
         .inner_size(1040.0, 800.0)
         .center()
+        .incognito(true)
         .build()
         .map_err(|error| format!("打开登录窗口失败：{error}"))?;
     Ok(json!({ "started": true }))
