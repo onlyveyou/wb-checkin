@@ -29,7 +29,8 @@ type IconName =
   | "antigravity"
   | "loomy"
   | "croli"
-  | "maas";
+  | "maas"
+  | "megaseek";
 
 const PATHS: Record<IconName, React.ReactNode> = {
   // 人形 + 对勾：账号签到
@@ -115,6 +116,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <ellipse cx="12" cy="6.8" rx="6.4" ry="2.6" />
       <path d="M5.6 6.8v4.4c0 1.4 2.9 2.6 6.4 2.6s6.4-1.2 6.4-2.6V6.8" />
       <path d="M5.6 11.2v4.4c0 1.4 2.9 2.6 6.4 2.6s6.4-1.2 6.4-2.6v-4.4" />
+    </>
+  ),
+  // 闪电：MegaSeek（每日免费 Token 额度）
+  megaseek: (
+    <>
+      <path d="M13.2 3.4 6.4 13.2h4.8l-.6 7.4 6.8-9.8h-4.8Z" />
     </>
   ),
 };

@@ -1436,3 +1436,97 @@ export interface UpdateProgress {
   downloaded: number;
   total?: number | null;
 }
+
+// ---------------------------------------------------------------------------
+// MegaSeek（megaseek.dev）：每日 100M Token 免费额度
+// ---------------------------------------------------------------------------
+
+export interface MegaSeekLimits {
+  dailyTokens: number;
+  rpm: number;
+  concurrency: number;
+  /** 控制台 limits.context_tokens；0 表示未声明 */
+  contextTokens: number;
+}
+
+export interface MegaSeekQuota {
+  used: number;
+  /** 下次重置时间（Unix 秒，UTC 00:00 = 北京时间 08:00） */
+  resetAt: number;
+}
+
+export interface MegaSeekServerKey {
+  id: string;
+  prefix: string;
+  name: string;
+  status: string;
+  /** 创建时间（Unix 秒） */
+  createdAt: number;
+}
+
+export interface MegaSeekUsageDay {
+  day: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  quotaTokens: number;
+}
+
+export interface MegaSeekSnapshot {
+  fetchedAt: number;
+  email: string;
+  planId: string;
+  credits: number;
+  planExpiresAt: number | null;
+  limits: MegaSeekLimits;
+  quota: MegaSeekQuota;
+  keys: MegaSeekServerKey[];
+  usage: MegaSeekUsageDay[];
+  warnings: string[];
+}
+
+export interface MegaSeekAccount {
+  id: string;
+  email: string;
+  active: boolean;
+  savedAt: number;
+  status: string;
+  error: string;
+  checkedAt: number;
+  hasApiKey: boolean;
+  apiKeyMask: string;
+  snapshot: MegaSeekSnapshot | null;
+}
+
+export interface MegaSeekModel {
+  id: string;
+  name: string;
+  vendor: string;
+  maxInputTokens: number;
+  dailyTokens: number;
+  rpm: number;
+  concurrency: number;
+  configured: boolean;
+}
+
+export interface MegaSeekState {
+  accounts: MegaSeekAccount[];
+  activeId: string;
+  models: MegaSeekModel[];
+  configuredModels: string[];
+}
+
+/** 保存 / 生成 / 测试 Key、配置模型的结果 */
+export interface MegaSeekActionResult {
+  ok: boolean;
+  message: string;
+  state: MegaSeekState;
+}
+
+export interface MegaSeekLoginPoll {
+  done: boolean;
+  status: string;
+  error?: string;
+  message?: string;
+  state?: MegaSeekState;
+}

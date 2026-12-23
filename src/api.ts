@@ -67,6 +67,9 @@ import type {
   MaasActionResult,
   MaasLoginPoll,
   MaasState,
+  MegaSeekActionResult,
+  MegaSeekLoginPoll,
+  MegaSeekState,
   UpdateInfo,
 } from "./types";
 
@@ -680,6 +683,47 @@ export const maasConfigModel = (modelId: string, enabled: boolean) =>
 
 /** 一键把清单里的全部对话模型配置到 WorkBuddy */
 export const maasConfigAll = () => invoke<MaasActionResult>("maas_config_all");
+
+// ---------------------------------------------------------------------------
+// MegaSeek（megaseek.dev）：每日 100M Token 免费额度
+// ---------------------------------------------------------------------------
+
+/** 本地账号列表、当前账号、固定模型（deepseek-v4.1-flash）及是否已配置 */
+export const megaseekState = () => invoke<MegaSeekState>("megaseek_state");
+
+/** 打开应用内登录窗口（megaseek.dev/login，需在窗口里完成邮箱登录与人机验证） */
+export const megaseekLoginStart = () => invoke<{ started: boolean }>("megaseek_login_start");
+
+/** 轮询登录窗口：拿到 ms_auth 且 /api/customer/me 可读就保存账号并返回最新 state */
+export const megaseekLoginPoll = () => invoke<MegaSeekLoginPoll>("megaseek_login_poll");
+
+export const megaseekLoginCancel = () => invoke<boolean>("megaseek_login_cancel");
+
+/** 拉指定账号（缺省为当前账号）的额度 / 用量 / Key 列表 */
+export const megaseekRefresh = (accountId?: string) =>
+  invoke<MegaSeekState>("megaseek_refresh", { accountId: accountId ?? null });
+
+export const megaseekSwitch = (accountId: string) =>
+  invoke<MegaSeekState>("megaseek_switch", { accountId });
+
+export const megaseekRemove = (accountId: string) =>
+  invoke<MegaSeekState>("megaseek_remove", { accountId });
+
+/** 保存（或传空串清除）某个账号的 API Key：与登录 cookie 存在同一个 0600 账号文件里 */
+export const megaseekSetApiKey = (accountId: string, apiKey: string) =>
+  invoke<MegaSeekActionResult>("megaseek_set_api_key", { accountId, apiKey });
+
+/** 在服务端创建该账号唯一的 API Key（明文只返回一次，立刻存本机；已有 Key 时拒绝） */
+export const megaseekCreateKey = (accountId: string) =>
+  invoke<MegaSeekActionResult>("megaseek_create_key", { accountId });
+
+/** 用 GET /v1/models 校验已保存的 API Key 是否有效（不消耗 Token） */
+export const megaseekTestKey = (accountId: string) =>
+  invoke<MegaSeekActionResult>("megaseek_test_key", { accountId });
+
+/** 配置 / 移除 deepseek-v4.1-flash 到 WorkBuddy 模型列表 */
+export const megaseekConfigModel = (modelId: string, enabled: boolean) =>
+  invoke<MegaSeekActionResult>("megaseek_config_model", { modelId, enabled });
 
 // ---------------------------------------------------------------------------
 // 软件内更新

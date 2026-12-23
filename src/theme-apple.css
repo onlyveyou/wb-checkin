@@ -1657,3 +1657,60 @@ hr {
     animation: none;
   }
 }
+
+/* ---------- MegaSeek 近 14 天用量 ---------- */
+
+.ms-bars {
+  margin-top: 4px;
+  height: 64px;
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.ms-bar-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+
+.ms-bar-stack {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  border-radius: 3px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.ms-bar-in {
+  background: var(--accent);
+  min-height: 1px;
+}
+
+.ms-bar-out {
+  background: var(--accent);
+  opacity: 0.42;
+  min-height: 1px;
+}
+
+.ms-bar-axis {
+  margin-top: 4px;
+  display: flex;
+  gap: 4px;
+}
+
+.ms-bar-axis span {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 9.5px;
+  line-height: 1.2;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

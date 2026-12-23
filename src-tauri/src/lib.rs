@@ -27,6 +27,8 @@ mod growth;
 mod localai;
 // 蚂蚁数科 MaaS：只读查看 Token Plan 用量与邀请信息，不做反代。
 mod maas;
+// MegaSeek：每日 100M Token 免费额度，网页登录保存 profile、生成 / 保存 Key 并配置模型。
+mod megaseek;
 mod logs;
 #[cfg(target_os = "macos")]
 mod menubar;
@@ -1877,6 +1879,70 @@ fn maas_config_all() -> Value {
     maas::config_all()
 }
 
+// ---------------------------------------------------------------------------
+// MegaSeek（megaseek.dev）
+//
+// 应用内 WebView 登录（邮箱 + 密码 + Turnstile），保存 ms_auth 会话 cookie 作 profile；
+// 用同源 /api/customer/* 接口读今日额度 / 用量 / Key 列表，可在服务端创建一次性明文
+// API Key（msk-），并把它存进本机 0600 账号文件，用来把 deepseek-v4.1-flash
+// 配置进 WorkBuddy 的 models.json（直连 api.megaseek.dev/v1）。
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn megaseek_state() -> Value {
+    megaseek::state()
+}
+
+#[tauri::command]
+fn megaseek_login_start(app: tauri::AppHandle) -> Result<Value, String> {
+    megaseek::open_login(&app)
+}
+
+#[tauri::command]
+async fn megaseek_login_poll(app: tauri::AppHandle) -> Value {
+    megaseek::poll_login(&app).await
+}
+
+#[tauri::command]
+fn megaseek_login_cancel(app: tauri::AppHandle) -> bool {
+    megaseek::cancel_login(&app)
+}
+
+#[tauri::command]
+async fn megaseek_refresh(account_id: Option<String>) -> Value {
+    megaseek::refresh(account_id.as_deref()).await
+}
+
+#[tauri::command]
+fn megaseek_switch(account_id: String) -> Result<Value, String> {
+    megaseek::switch_account(&account_id)
+}
+
+#[tauri::command]
+fn megaseek_remove(account_id: String) -> Value {
+    megaseek::remove_account(&account_id)
+}
+
+#[tauri::command]
+fn megaseek_set_api_key(account_id: String, api_key: String) -> Value {
+    megaseek::set_api_key(&account_id, &api_key)
+}
+
+#[tauri::command]
+async fn megaseek_create_key(account_id: String) -> Value {
+    megaseek::create_key(&account_id).await
+}
+
+#[tauri::command]
+async fn megaseek_test_key(account_id: String) -> Value {
+    megaseek::test_key(&account_id).await
+}
+
+#[tauri::command]
+fn megaseek_config_model(model_id: String, enabled: bool) -> Value {
+    megaseek::config_model(&model_id, enabled)
+}
+
 
 // ---------------------------------------------------------------------------
 // 菜单栏常驻
@@ -2560,6 +2626,15 @@ pub fn run() {
                     maas::finish_login_on_close(&handle).await;
                 });
             }
+            // 用户手动关 MegaSeek 登录窗：同样先拿窗口里的 ms_auth cookie 调一次 /me，
+            // 已登录就照样保存账号，随后销毁窗口。
+            WindowEvent::CloseRequested { api, .. } if window.label() == megaseek::LOGIN_WINDOW => {
+                api.prevent_close();
+                let handle = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    megaseek::finish_login_on_close(&handle).await;
+                });
+            }
             // 面板失焦即收起：点面板以外的任何地方都该把它关掉。
             // 顺手记下时刻给 toggle_popover 去重，否则点托盘关不掉面板。
             WindowEvent::Focused(false) if window.label() == POPOVER_LABEL => {
@@ -2721,6 +2796,17 @@ pub fn run() {
             maas_set_api_key,
             maas_config_model,
             maas_config_all,
+            megaseek_state,
+            megaseek_login_start,
+            megaseek_login_poll,
+            megaseek_login_cancel,
+            megaseek_refresh,
+            megaseek_switch,
+            megaseek_remove,
+            megaseek_set_api_key,
+            megaseek_create_key,
+            megaseek_test_key,
+            megaseek_config_model,
             update_app_version,
             update_check,
             update_install,
