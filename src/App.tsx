@@ -893,7 +893,7 @@ export default function App() {
     }
   };
 
-  /** 弹系统授权提示，并把系统设置停在「辅助功能」页。 */
+  /** 打开系统设置里的界面控制授权面板。 */
   const grantAx = async () => {
     try {
       setAx(await api.axRequestTrust());

@@ -80,7 +80,7 @@ fn ax_panel_for(major: u32, minor: u32) -> AxPanel {
             where_: "系统设置 → 隐私与安全性 → 设备控制和数据访问",
             detail: "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的「去体验」只能这样完成。",
             steps: vec![
-                "点「去授权」打开系统设置，在列表里打开 WB-Checkin 的开关（可能需要输入密码）。",
+                "点「去授权」打开系统设置，在列表里打开 WB-Checkin 的开关（列表里没有就点左下角「+」添加；可能需要输入密码）。",
                 "勾完切回本应用，会自动变成已授权。",
             ],
         }
@@ -90,7 +90,7 @@ fn ax_panel_for(major: u32, minor: u32) -> AxPanel {
             where_: "系统设置 → 隐私与安全性 → 辅助功能",
             detail: "替你在 WorkBuddy 客户端里点一下界面 —— 「待体验」里的「去体验」只能这样完成。",
             steps: vec![
-                "点「去授权」打开系统设置，在列表里勾选 WB-Checkin。",
+                "点「去授权」打开系统设置，在列表里勾选 WB-Checkin（列表里没有就点左下角「+」添加）。",
                 "勾完切回本应用，会自动变成已授权。",
             ],
         }
@@ -184,8 +184,9 @@ pub fn status() -> Value {
 
 /// 把用户送到对应权限的系统设置面板。
 ///
-/// 「辅助功能」走 `axdrive::request_trust`：它先弹一次系统授权提示，再打开
-/// 对应面板（系统自己的引导比纯跳转清楚）。「App 管理」没有查询/请求 API，
+/// 「辅助功能 / 设备控制和数据访问」走 `axdrive::request_trust`：只打开对应面板
+/// （27.3 起顺带按目标 App 发起一次请求，不再弹旧的系统提示——设置页本身就能勾选，
+/// 再弹一个提示既重复，勾完开关后它也不会自动消失）。「App 管理」没有查询/请求 API，
 /// 直接打开「隐私与安全性 → App 管理」子页（锚点取自系统 SecurityPrivacy
 /// 的 TCCServiceList：kTCCServiceSystemPolicyAppBundles → Privacy_AppBundles）。
 pub fn open_settings(id: &str) -> Result<(), String> {

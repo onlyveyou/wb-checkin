@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as api from "../api";
 import type { PermissionsStatus } from "../api";
@@ -74,6 +74,31 @@ export default function PermissionGuide({ onClose }: Props) {
     }
   }, []);
 
+  /** 列表曾经有缺项（这次引导是真的要授权），全部变绿后才自动关闭。 */
+  const wasIncompleteRef = useRef(false);
+  const closedRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // 用户切回本窗口时，轮询/聚焦刷新会把最后一项刷成已授权；
+  // 停留片刻让人看到「已授权」，然后自动收起引导框，不再需要手动点关闭。
+  useEffect(() => {
+    if (!status) return;
+    const list = status.items ?? [];
+    if (list.length === 0) return;
+    if (list.some((item) => !item.ok)) {
+      wasIncompleteRef.current = true;
+      return;
+    }
+    if (!wasIncompleteRef.current || closedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (closedRef.current) return;
+      closedRef.current = true;
+      onCloseRef.current();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
   const items = status?.items ?? [];
   const missing = items.filter((item) => !item.ok);
   const allOk = items.length > 0 && missing.length === 0;
@@ -90,7 +115,7 @@ export default function PermissionGuide({ onClose }: Props) {
             {allOk
               ? "两项都授权好了，可以开始使用。"
               : hasSteps
-                ? `还差 ${missing.length} 项。照下面的步骤在系统设置里完成，切回本窗口后状态会自动刷新。`
+                ? `还差 ${missing.length} 项。照下面的步骤在系统设置里完成，切回本窗口后状态会自动刷新，全部授权后本提示会自动关闭。`
                 : `还差 ${missing.length} 项。授权只能在系统设置里完成 —— 点「去授权」打开对应页面，勾上之后切回来，这里会自动变成已授权。如果开关已经打开但仍显示未授权：先按 ⌘Q 退出本应用再打开；还是不行就点下面「重置授权并重启」，再重新勾一次。`}
           </div>
 

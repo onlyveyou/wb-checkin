@@ -89,10 +89,8 @@ extern "C" {
         value_callbacks: *const c_void,
     ) -> CFDictionaryRef;
     fn CFGetTypeID(value: CFTypeRef) -> usize;
-    fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
-    fn CFBooleanGetTypeID() -> usize;
     fn CFRetain(value: CFTypeRef) -> CFTypeRef;
     fn CFRelease(value: *const c_void);
 
@@ -612,16 +610,17 @@ pub fn status() -> Value {
     })
 }
 
-/// 主动弹一次系统授权提示。
+/// 把用户送到系统授权面板。
 ///
-/// 之前这里崩过：`CFDictionaryCreate` 传 NULL 回调时字典按指针比 key，
-/// `AXIsProcessTrustedWithOptions` 查不到自己的 key 就会拿 NULL 去 `CFGetTypeID`，
-/// 段错误（`KERN_INVALID_ADDRESS at 0x8`）。必须传标准回调表。
+/// macOS 27.3 起控制其他 App 改走「系统与 App 保护覆盖」，系统不再弹
+/// 「打开系统设置」的旧提示，也不能一键把本应用加进列表。这里按目标 App 发起
+/// 一次请求（让本应用进入系统的「最近请求」/ 触发已登记应用的询问），再打开
+/// 对应设置页，由用户点「+」添加本应用——其他自动化 App 也是这么引导的。
+///
+/// 27.3 之前只打开设置页：以前还会带 `AXTrustedCheckOptionPrompt` 调一次系统 API，
+/// 那会在跳转设置页的同时弹一个「WB-Checkin 想控制此 Mac」系统提示；设置页里本来
+/// 就能直接勾选，这个提示既重复，用户勾完开关后它也不会自己消失，所以去掉。
 pub fn request_trust() -> Value {
-    // macOS 27.3 起控制其他 App 改走「系统与 App 保护覆盖」，系统不再弹
-    // 「打开系统设置」的旧提示，也不能一键把本应用加进列表。这里按目标 App 发起
-    // 一次请求（让本应用进入系统的「最近请求」/ 触发已登记应用的询问），并打开
-    // 对应设置页，由用户点「+」添加本应用——其他自动化 App 也是这么引导的。
     if let Some(key) = ax_symbol_string("kAXTrustedCheckOptionTargetBundleIdentifier") {
         if let Some(target) = CFStr::new(WORKBUDDY_BUNDLE_ID) {
             unsafe {
@@ -630,20 +629,6 @@ pub fn request_trust() -> Value {
                     CFRelease(options);
                 }
             }
-        }
-        let _ = open_settings();
-        return status();
-    }
-
-    unsafe {
-        let prompt = build_prompt_options();
-        if let Some((options, key)) = prompt {
-            // 先确认字典里真能查到，查不到就别交给 AX，免得它崩。
-            let looked_up = CFDictionaryGetValue(options, key.raw());
-            if !looked_up.is_null() && CFGetTypeID(looked_up) == CFBooleanGetTypeID() {
-                let _ = AXIsProcessTrustedWithOptions(options);
-            }
-            CFRelease(options);
         }
     }
     let _ = open_settings();
@@ -675,30 +660,6 @@ unsafe fn trust_query_option_raw(
         None
     } else {
         Some(options)
-    }
-}
-
-/// 构造 `{ AXTrustedCheckOptionPrompt: true }`。返回值带上 key，方便调用方自查一次。
-unsafe fn build_prompt_options() -> Option<(CFDictionaryRef, CFStr)> {
-    let key = CFStr::new("AXTrustedCheckOptionPrompt")?;
-    let value = kCFBooleanTrue;
-    if value.is_null() || CFGetTypeID(value) != CFBooleanGetTypeID() {
-        return None;
-    }
-    let keys = [key.raw()];
-    let values = [value];
-    let options = CFDictionaryCreate(
-        std::ptr::null(),
-        keys.as_ptr(),
-        values.as_ptr(),
-        1,
-        &kCFTypeDictionaryKeyCallBacks as *const Opaque as *const c_void,
-        &kCFTypeDictionaryValueCallBacks as *const Opaque as *const c_void,
-    );
-    if options.is_null() {
-        None
-    } else {
-        Some((options, key))
     }
 }
 
