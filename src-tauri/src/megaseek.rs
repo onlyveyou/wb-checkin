@@ -43,7 +43,12 @@ const USER_AGENT: &str =
 
 /// 免费档唯一模型（官网口径：deepseek-v4.1-flash，200K 上下文）。
 pub const MODEL_ID: &str = "deepseek-v4.1-flash";
-const MODEL_NAME: &str = "DeepSeek V4.1 Flash";
+/// WorkBuddy 模型选择器会显示成 `name:id`，多个渠道都有 DeepSeek V4.1 Flash，
+/// 名字带上渠道前缀才能和 MaaS / DevEco / OpenCode 等区分开。
+const MODEL_NAME: &str = "MegaSeek · DeepSeek V4.1 Flash";
+/// 实测确认的能力（与 `specs_for`、`entry_matches_spec` 共用，避免两处漂移）。
+const SUPPORTS_IMAGES: bool = true;
+const SUPPORTS_REASONING: bool = false;
 /// 控制台没给上下文上限时的兜底（官网 /api/customer/catalog: free_context_tokens=200000）。
 const FALLBACK_CONTEXT_TOKENS: u64 = 200_000;
 /// 真正的会话凭据（HttpOnly，Path=/api，值 `mss-…`）：接口鉴权只认它。
@@ -296,24 +301,18 @@ fn migrate_entries(store: &Store) {
 
 fn entry_matches_spec(store: &Store, entry: &Value) -> bool {
     let text_is = |key: &str, want: &str| entry.get(key).and_then(Value::as_str) == Some(want);
-    if !text_is("url", CHAT_URL) || !text_is("vendor", VENDOR) {
+    if !text_is("url", CHAT_URL) || !text_is("vendor", VENDOR) || !text_is("name", MODEL_NAME) {
         return false;
     }
     if entry.get("maxInputTokens").and_then(Value::as_u64) != Some(context_tokens_of(store)) {
         return false;
     }
-    if entry
-        .get("supportsImages")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    // 注意这里要和 specs_for 的实际取值比对：旧实现在 supports_images=false 时写成了
+    // 「true 即不匹配」，改成 true 后会每轮都判过期、反复重写 models.json。
+    if entry.get("supportsImages").and_then(Value::as_bool).unwrap_or(false) != SUPPORTS_IMAGES {
         return false;
     }
-    if entry
-        .get("supportsReasoning")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if entry.get("supportsReasoning").and_then(Value::as_bool).unwrap_or(false) != SUPPORTS_REASONING {
         return false;
     }
     if entry.get("supportsToolCall").and_then(Value::as_bool) != Some(true) {
@@ -581,8 +580,8 @@ fn specs_for(store: &Store, ids: &[String]) -> Vec<crate::models::ChannelSpec> {
             // 保持 supports_reasoning=false（migrate_entries 会在规格变化时自动重写旧条目）。
             max_output_tokens: None,
             // 实测 2026-12-23：传 image_url 纯蓝 8x8 PNG 正确答「蓝色」，prompt_tokens 上涨，确认视觉可用。
-            supports_images: true,
-            supports_reasoning: false,
+            supports_images: SUPPORTS_IMAGES,
+            supports_reasoning: SUPPORTS_REASONING,
             reasoning: None,
         })
         .collect()
@@ -1528,5 +1527,51 @@ mod tests {
         assert!(!has_session("ms_auth=1; foo=1"));
         assert!(!has_session("ms_session=; ms_auth=1"));
         assert!(!has_session("other=1"));
+    }
+
+    /// 回归：条目按 specs_for 写入后必须被认作「匹配」，否则每轮 state 都判过期重写；
+    /// 改名（区分渠道）或能力变化后也必须识别为过期并触发迁移。
+    #[test]
+    fn entry_matches_spec_tracks_spec_and_name() {
+        let store = Store {
+            active: "a@example.com".into(),
+            accounts: vec![Account {
+                id: "a@example.com".into(),
+                email: "a@example.com".into(),
+                cookies: "ms_session=x".into(),
+                api_key: "msk-test".into(),
+                saved_at: 1,
+                snapshot: Some(json!({ "limits": { "contextTokens": 200_000 } })),
+                status: "ok".into(),
+                error: String::new(),
+                checked_at: 0,
+            }],
+        };
+        let spec = specs_for(&store, &[MODEL_ID.to_string()]).remove(0);
+        let entry = json!({
+            "id": spec.id,
+            "name": spec.name,
+            "url": CHAT_URL,
+            "vendor": VENDOR,
+            "maxInputTokens": spec.max_input_tokens,
+            "supportsImages": spec.supports_images,
+            "supportsReasoning": spec.supports_reasoning,
+            "supportsToolCall": true,
+            "apiKey": "msk-test",
+        });
+        assert!(entry_matches_spec(&store, &entry));
+        assert_eq!(spec.name, "MegaSeek · DeepSeek V4.1 Flash");
+
+        let mut old_images = entry.clone();
+        old_images["supportsImages"] = json!(false);
+        assert!(!entry_matches_spec(&store, &old_images));
+
+        let mut old_name = entry.clone();
+        old_name["name"] = json!("DeepSeek V4.1 Flash");
+        assert!(!entry_matches_spec(&store, &old_name));
+
+        let mut old_key = entry.clone();
+        old_key["apiKey"] = json!("msk-other");
+        assert!(!entry_matches_spec(&store, &old_key));
     }
 }
