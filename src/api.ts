@@ -694,7 +694,7 @@ export const megaseekState = () => invoke<MegaSeekState>("megaseek_state");
 /** 打开应用内登录窗口（megaseek.dev/login，需在窗口里完成邮箱登录与人机验证） */
 export const megaseekLoginStart = () => invoke<{ started: boolean }>("megaseek_login_start");
 
-/** 轮询登录窗口：拿到 ms_auth 且 /api/customer/me 可读就保存账号并返回最新 state */
+/** 轮询登录窗口：拿到 ms_session 且 /api/customer/me 可读就保存账号并返回最新 state */
 export const megaseekLoginPoll = () => invoke<MegaSeekLoginPoll>("megaseek_login_poll");
 
 export const megaseekLoginCancel = () => invoke<boolean>("megaseek_login_cancel");

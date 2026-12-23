@@ -4,8 +4,8 @@
 //! 与登录约束不同：
 //!
 //! - 登录页 `https://megaseek.dev/login?next=%2Fdashboard` 是邮箱 + 密码 + Cloudflare
-//!   Turnstile 人机验证，登录成功后服务端下发 HttpOnly 会话 cookie `ms_auth`；
-//! - 登录后控制台同源接口（`/api/customer/*`，带 `ms_auth` cookie）：
+//!   Turnstile 人机验证，登录成功后服务端下发 HttpOnly 会话 cookie `ms_session`（Path=/api）；
+//! - 登录后控制台同源接口（`/api/customer/*`，带 `ms_session` cookie）：
 //!     GET    /api/customer/me             → { account, limits, quota }
 //!     GET    /api/customer/usage?days=15  → { data: [{ day, requests, prompt_tokens, completion_tokens, quota_tokens }] }
 //!     GET    /api/customer/keys           → { data: [{ id, prefix, name, status, created_at }] }
@@ -15,7 +15,7 @@
 //! - 模型调用走 `https://api.megaseek.dev/v1/chat/completions`，用保存的 `msk-` Key，
 //!   不经过本机反代；注入 WorkBuddy `models.json` 用裸模型名（`inject_channel_plain`）。
 //!
-//! 凭据只落在 `~/.wb-checkin/megaseek-accounts.json`（0600）：会话 cookie 只挑 `ms_auth`，
+//! 凭据只落在 `~/.wb-checkin/megaseek-accounts.json`（0600）：会话 cookie 只挑 `ms_session` 与 `ms_auth`，
 //! API Key 只存本机、页面只显示掩码。不保存邮箱密码。
 
 use reqwest::Method;
@@ -46,8 +46,10 @@ pub const MODEL_ID: &str = "deepseek-v4.1-flash";
 const MODEL_NAME: &str = "DeepSeek V4.1 Flash";
 /// 控制台没给上下文上限时的兜底（官网 /api/customer/catalog: free_context_tokens=200000）。
 const FALLBACK_CONTEXT_TOKENS: u64 = 200_000;
-/// 会话 cookie 名称（HttpOnly）。
-const SESSION_COOKIE: &str = "ms_auth";
+/// 真正的会话凭据（HttpOnly，Path=/api，值 `mss-…`）：接口鉴权只认它。
+const SESSION_COOKIE: &str = "ms_session";
+/// 登录标记 cookie（`ms_auth=1`，Path=/）：单独发给 `/api/customer/*` 会 401。
+const SESSION_MARKER: &str = "ms_auth";
 /// 当前账号没有 Key 时，服务端免费档的默认每日额度。
 const FALLBACK_DAILY_TOKENS: u64 = 100_000_000;
 
@@ -60,7 +62,7 @@ struct Account {
     /// 账号标识：控制台返回的邮箱小写。
     id: String,
     email: String,
-    /// 发给 megaseek.dev 的 `Cookie` 请求头（只含 `ms_auth`，只存本机 0600 文件）。
+    /// 发给 megaseek.dev 的 `Cookie` 请求头（只含 `ms_session` 与 `ms_auth`，只存本机 0600 文件）。
     cookies: String,
     /// 本机保存的 `msk-` API Key（只存本机 0600 文件，不回显全文）。
     api_key: String,
@@ -1228,7 +1230,7 @@ pub async fn test_key(account_id: &str) -> Value {
 static LOGIN_SAVED_ON_CLOSE: AtomicBool = AtomicBool::new(false);
 
 /// 打开应用内登录窗口。MegaSeek 登录页是邮箱 + 密码 + Turnstile，登录成功后
-/// 页面跳到 `next=/dashboard` 并下发 HttpOnly 的 `ms_auth` cookie。
+/// 页面跳到 `next=/dashboard` 并下发 HttpOnly 的 `ms_session`（Path=/api）与 `ms_auth` cookie。
 pub fn open_login(app: &AppHandle) -> Result<Value, String> {
     LOGIN_SAVED_ON_CLOSE.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(LOGIN_WINDOW) {
@@ -1261,14 +1263,16 @@ fn is_megaseek_domain(domain: &str) -> bool {
     normalized == "megaseek.dev" || normalized.ends_with(".megaseek.dev")
 }
 
-/// 从登录窗口的 cookie store 里挑出 megaseek.dev 域的会话 cookie（只取 `ms_auth`）。
+/// 从登录窗口的 cookie store 里挑出 megaseek.dev 域的会话 cookie（`ms_session` + `ms_auth`）。
 /// 不把 Cloudflare 的 `__cf_bm` / `cf_clearance` 等带进本进程的 reqwest 请求：
 /// 它们与 WebView 的 UA / TLS 指纹绑定，换客户端发送反而可能被 Cloudflare 拒。
 fn cookie_header_of(cookies: &[tauri::webview::Cookie<'static>]) -> String {
     cookies
         .iter()
         .filter(|cookie| is_megaseek_domain(cookie.domain().unwrap_or("")))
-        .filter(|cookie| cookie.name() == SESSION_COOKIE && !cookie.value().is_empty())
+        .filter(|cookie| {
+            matches!(cookie.name(), SESSION_COOKIE | SESSION_MARKER) && !cookie.value().is_empty()
+        })
         .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
         .collect::<Vec<_>>()
         .join("; ")
@@ -1518,8 +1522,9 @@ mod tests {
         assert!(is_megaseek_domain("api.megaseek.dev"));
         assert!(!is_megaseek_domain("evil-megaseek.dev"));
         assert!(!is_megaseek_domain("example.com"));
-        assert!(has_session("ms_auth=abc; foo=1"));
-        assert!(!has_session("ms_auth=; foo=1"));
+        assert!(has_session("ms_session=mss-abc; ms_auth=1"));
+        assert!(!has_session("ms_auth=1; foo=1"));
+        assert!(!has_session("ms_session=; ms_auth=1"));
         assert!(!has_session("other=1"));
     }
 }

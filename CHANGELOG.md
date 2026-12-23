@@ -7,11 +7,21 @@
 
 ## [未发布]
 
+## [1.13.1] - 2026-12-23
+
+### 新增
+
+### 变更
+
+### 修复
+
+- 修复 MegaSeek 登录后一直卡在「等待登录窗口里完成登录」：控制台真正的会话凭据是 `ms_session`（Path=/api），`ms_auth=1` 只是登录标记，单独发给 `/api/customer/*` 会返回 401；现在登录轮询与保存的 profile 同时带上两者，并以 `ms_session` 判断是否已登录
+
 ## [1.13.0] - 2026-12-23
 
 ### 新增
 
-- 新增 MegaSeek 面板（模型渠道页）：应用内打开 MegaSeek 控制台完成邮箱密码登录并过 Cloudflare 验证后，保存会话 profile 到 `~/.wb-checkin/megaseek-accounts.json`（仅存 `ms_auth` cookie，0600）；可多账号切换、删除、重新登录
+- 新增 MegaSeek 面板（模型渠道页）：应用内打开 MegaSeek 控制台完成邮箱密码登录并过 Cloudflare 验证后，保存会话 profile 到 `~/.wb-checkin/megaseek-accounts.json`（仅存会话 cookie，0600）；可多账号切换、删除、重新登录
 - API Key 管理：说明每账号仅一个 Key，支持「生成 API Key」（调用控制台一次性返回明文并本地保存，已有 Key 会提示先去控制台删除）、粘贴已有 Key 保存（`msk-` 前缀校验）、测试 Key（`GET /v1/models`，不耗 Token）、清除 Key
 - 今日免费额度与近 14 天用量：展示剩余/上限进度条、已用、重置时间（UTC 00:00 / 北京时间 08:00）、套餐限速与上下文长度；近 14 个 UTC 日输入/输出 Token 堆叠柱状图；面板每 60 秒自动刷新，可手动刷新
 - 模型配置：一键把 `deepseek-v4.1-flash` 注入 WorkBuddy `models.json`（200K 上下文、免费档 100M Token/天、10 RPM / 3 并发），支持移除；Key 变更或账号切换时自动重写已配置的条目

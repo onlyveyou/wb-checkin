@@ -10,7 +10,7 @@ import type {
 /**
  * MegaSeek（megaseek.dev）面板。
  *
- * - 应用内 WebView 登录（邮箱 + 密码 + Turnstile），把 ms_auth 会话 cookie 存成账号 profile；
+ * - 应用内 WebView 登录（邮箱 + 密码 + Turnstile），把 ms_session 会话 cookie 存成账号 profile；
  * - 用控制台同源接口展示今日剩余 Token（每日 100M 免费额度，UTC 00:00 / 北京时间 08:00 重置）、
  *   限速与近 14 天用量；
  * - 支持在服务端生成一次性明文 API Key（msk-，每账号仅一个）或粘贴已有 Key，只存本机 0600 文件；
@@ -182,7 +182,7 @@ export default function MegaseekPanel({
     [],
   );
 
-  // 登录轮询：主进程拿到 ms_auth 且 /api/customer/me 可读后会保存账号并返回最新 state。
+  // 登录轮询：主进程拿到 ms_session 且 /api/customer/me 可读后会保存账号并返回最新 state。
   useEffect(() => {
     if (!login) return;
     let cancelled = false;
@@ -415,7 +415,7 @@ export default function MegaseekPanel({
           <div className="ferry-title">MegaSeek</div>
           <div className="ferry-sub">
             每日 100M Token 免费额度（UTC 00:00 / 北京时间 08:00 重置）：应用内登录 megaseek.dev
-            保存账号 profile（ms_auth cookie + API Key 只存本机），看今日剩余与近 14 天用量；
+            保存账号 profile（ms_session cookie + API Key 只存本机），看今日剩余与近 14 天用量；
             并把唯一免费模型 deepseek-v4.1-flash（200K 上下文）配置到 WorkBuddy。
           </div>
         </div>
@@ -899,7 +899,7 @@ export default function MegaseekPanel({
 
           <div className="ferry-note">
             数据来自 megaseek.dev 控制台同源接口（/api/customer/me、/usage、/keys）；登录 cookie（仅
-            ms_auth）与 API Key 都存在 ~/.wb-checkin/megaseek-accounts.json（0600，仅本人可读）。
+            ms_session）与 API Key 都存在 ~/.wb-checkin/megaseek-accounts.json（0600，仅本人可读）。
             MegaSeek 为独立第三方服务（与 DeepSeek 无关），免费额度与可用性以官网为准，建议只用于可丢弃的测试任务。
           </div>
         </>

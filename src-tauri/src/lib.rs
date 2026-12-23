@@ -1882,7 +1882,7 @@ fn maas_config_all() -> Value {
 // ---------------------------------------------------------------------------
 // MegaSeek（megaseek.dev）
 //
-// 应用内 WebView 登录（邮箱 + 密码 + Turnstile），保存 ms_auth 会话 cookie 作 profile；
+// 应用内 WebView 登录（邮箱 + 密码 + Turnstile），保存 ms_session 会话 cookie 作 profile；
 // 用同源 /api/customer/* 接口读今日额度 / 用量 / Key 列表，可在服务端创建一次性明文
 // API Key（msk-），并把它存进本机 0600 账号文件，用来把 deepseek-v4.1-flash
 // 配置进 WorkBuddy 的 models.json（直连 api.megaseek.dev/v1）。
@@ -2626,7 +2626,7 @@ pub fn run() {
                     maas::finish_login_on_close(&handle).await;
                 });
             }
-            // 用户手动关 MegaSeek 登录窗：同样先拿窗口里的 ms_auth cookie 调一次 /me，
+            // 用户手动关 MegaSeek 登录窗：同样先拿窗口里的 ms_session cookie 调一次 /me，
             // 已登录就照样保存账号，随后销毁窗口。
             WindowEvent::CloseRequested { api, .. } if window.label() == megaseek::LOGIN_WINDOW => {
                 api.prevent_close();
